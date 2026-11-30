@@ -165,7 +165,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
     outputs:
       service: ${{ steps.id.outputs.service }}
@@ -220,7 +220,7 @@ jobs:
   # alongside `resolve` rather than after it and adds nothing to the critical path.
   docs-only:
     name: Documentation-only change
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
     permissions:
       contents: read
@@ -286,7 +286,7 @@ jobs:
   # than a hole, and test_pin_only_diff.py asserts every line of it.
   pin-only:
     name: Dependency-pin-only change
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
     permissions:
       contents: read
@@ -336,7 +336,7 @@ jobs:
   supported-language:
     name: Language is supported
     needs: resolve
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 2)
     steps:
       - name: Refuse a language this pipeline cannot build
@@ -362,7 +362,7 @@ jobs:
     name: Repository standards
     needs: [resolve, pin-only]
     if: needs.pin-only.outputs.pin_only != 'true'
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 45 # x3 for the self-hosted runners on the dev Docker host (was 15)
     steps:
       - name: Check out the service repo
@@ -1279,7 +1279,7 @@ jobs:
   lanes:
     name: Required workflow lanes
     needs: resolve
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
     steps:
       - uses: actions/checkout@v4
@@ -1586,7 +1586,7 @@ jobs:
     if: needs.pin-only.outputs.pin_only != 'true'
     permissions:
       contents: read
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 30 # x3 for the self-hosted runners on the dev Docker host (was 10)
     steps:
       - uses: actions/checkout@v4
@@ -1706,7 +1706,7 @@ jobs:
     name: ADR and API contract validation
     needs: [resolve, pin-only]
     if: needs.pin-only.outputs.pin_only != 'true'
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 30 # x3 for the self-hosted runners on the dev Docker host (was 10)
     permissions:
       contents: read
@@ -2222,7 +2222,7 @@ jobs:
     if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.repo_kind == 'deployable' && needs.pin-only.outputs.pin_only != 'true'
     permissions:
       contents: read
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
     steps:
       - name: Check out the service repo
@@ -2282,7 +2282,7 @@ jobs:
     if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.repo_kind == 'deployable' && needs.pin-only.outputs.pin_only != 'true'
     permissions:
       contents: read
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
     steps:
       - name: Check out the service repo
@@ -3081,7 +3081,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 45 # x3 for the self-hosted runners on the dev Docker host (was 15)
     steps:
       - uses: actions/checkout@v4
@@ -3133,7 +3133,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 45 # x3 for the self-hosted runners on the dev Docker host (was 15)
     steps:
       # Checked out under the repository's real name, not a fixed "service" directory.
@@ -3184,7 +3184,7 @@ jobs:
     # cannot have moved a dependency, so the review would compare a set against itself.
     needs: [resolve, docs-only]
     if: github.event_name == 'pull_request' && needs.docs-only.outputs.docs_only != 'true'
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 30 # x3 for the self-hosted runners on the dev Docker host (was 10)
     steps:
       - uses: actions/checkout@v4
@@ -3363,7 +3363,7 @@ jobs:
             seeding, schema, dockerfile, structure, vulnerabilities, sqlc, docs, contracts, contract,
             openapi-generator, lanes, integration, docker-tests, e2e]
     if: ${{ !cancelled() }}
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
     permissions: {}
     steps:
@@ -3404,7 +3404,7 @@ jobs:
     # does not run once any needed job has been skipped - which is the normal shape here, so the
     # alert would have fired only on the subset of runs where every gate happened to be relevant.
     if: always() && contains(needs.*.result, 'failure')
-    runs-on: inboxxhq-ci
+    runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
     permissions:
       contents: read
