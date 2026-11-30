@@ -72,6 +72,10 @@ DOCS_END = "<!-- END dockerfile-standard-controls -->"
 # tag - see version_matrix_pinned for what that cost.
 EXPECTED_BUILDER_TAG = "1.26-alpine3.24"
 EXPECTED_RUNTIME_TAG = "3.24"
+# The Go language level images compile at is NOT a literal here. It is read from the one file
+# service-ci's library build reads too (scripts/check-image-language-level.sh), so the level a
+# library is proven to compile at and the level DS-0019 holds every Dockerfile to cannot differ.
+GO_LANG_LEVEL_FILE = Path(__file__).resolve().parent / "go-image-language-level"
 ALLOWED_VERSION_ARGS = {"BUILDER_IMAGE_TAG", "RUNTIME_IMAGE_TAG", "GO_LANG_VERSION",
                         "TARGETARCH", "RUNTIME_UID", "RUNTIME_GID", "IMAGE_REVISION",
                         "IMAGE_CREATED", "GO_BUILD_TAGS"}
@@ -505,6 +509,65 @@ def no_build_time_codegen(df: Dockerfile) -> Finding:
     return Finding(True, "no build-time code generation")
 
 
+_LANG_FLAG = re.compile(r"-lang=go([^\s\"']*)")
+
+
+def expected_go_lang_level() -> str:
+    """The language level from scripts/go-image-language-level, e.g. "1.25"."""
+    level = GO_LANG_LEVEL_FILE.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"1\.\d+", level):
+        raise SystemExit(f"error: {GO_LANG_LEVEL_FILE} must hold one Go language version "
+                         f"such as 1.25, found {level!r}")
+    return level
+
+
+def go_language_level_pinned(df: Dockerfile) -> Finding:
+    """Every `-lang=go<X>` the Dockerfile compiles with resolves to the central level.
+
+    Shared libraries are built at that level before they can release (service-ci, "Module
+    compiles at the image language level"). An image compiling at an older level would be
+    building code no check ever compiled that way, which is the failure the library check
+    exists to prevent, moved to wherever the level was changed by hand.
+
+    A Dockerfile with no -lang flag passes: each module is then compiled at its own go.mod
+    level, which is what its own tests already compiled.
+    """
+    expected = expected_go_lang_level()
+    # A stage re-declares a global ARG bare (`ARG GO_LANG_VERSION`) to bring its default into
+    # scope, as the template does. That inherits the default; it does not erase it.
+    args: dict[str, str] = {}
+    for i in df.instrs("ARG"):
+        for decl in i.args.split():
+            name, _, default = decl.partition("=")
+            default = default.strip().strip('"').strip("'")
+            if default or name.strip() not in args:
+                args[name.strip()] = default
+    errs, observed = [], []
+    for i in df.instructions:
+        if i.op not in ("ENV", "RUN", "ARG"):
+            continue
+        for m in _LANG_FLAG.finditer(i.args):
+            raw = m.group(1)
+            resolved, missing = _resolve_tag(raw, args) if "$" in raw else (raw, None)
+            if missing:
+                errs.append(f"line {i.lineno}: -lang=go{raw} references ARG {missing!r}, which "
+                            f"has no default - the level the image compiles at cannot be read "
+                            f"from the Dockerfile")
+            elif resolved != expected:
+                errs.append(f"line {i.lineno}: compiles at go{resolved or '<empty>'}"
+                            + (f" (from go{raw})" if raw != resolved else "")
+                            + f", not go{expected}")
+            else:
+                observed.append(f"line {i.lineno}: go{resolved}"
+                                + (f" (via go{raw})" if raw != resolved else ""))
+    if errs:
+        return Finding(False, "; ".join(errs) + f" - shared libraries are only proven to "
+                       f"compile at go{expected} (scripts/go-image-language-level)")
+    if not observed:
+        return Finding(True, "no -lang flag: each module compiles at its own go.mod level")
+    return Finding(True, f"language level matches the central go{expected}: " + ", ".join(observed))
+
+
 def no_add_instruction(df: Dockerfile) -> Finding:
     hits = df.instrs("ADD")
     if hits:
@@ -615,6 +678,7 @@ DETECTORS = {
     "no_freeform_version_args": no_freeform_version_args,
     "secret_mount_for_credentials": secret_mount_for_credentials,
     "package_allowlist": package_allowlist,
+    "go_language_level_pinned": go_language_level_pinned,
 }
 
 

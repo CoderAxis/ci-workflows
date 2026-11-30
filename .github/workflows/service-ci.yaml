@@ -605,6 +605,20 @@ jobs:
           rm -rf "${RUNNER_TEMP:?}/ci-workflows-central"
           mv .central "${RUNNER_TEMP}/ci-workflows-central"
 
+      # A library's tests compile at its go.mod level; every service image compiles the same
+      # packages one level lower (GOFLAGS=-gcflags=all=-lang=go<level>, templates/Dockerfile.service).
+      # product-core v0.43.0 used `new(expr)`, passed this job, released, and stopped a service
+      # image from building. So the module is built here at the image level before anything can
+      # release it. The level is in scripts/go-image-language-level and nowhere else: the
+      # Dockerfile standard holds every image to the same file (DS-0019).
+      #
+      # Libraries only. A deployable's own packages are compiled at this level by its image build,
+      # and its dependencies by this step in their own repositories.
+      - name: Module compiles at the image language level
+        if: needs.resolve.outputs.repo_kind != 'deployable'
+        shell: bash
+        run: bash "${RUNNER_TEMP}/ci-workflows-central/scripts/check-image-language-level.sh"
+
       # A test that starts its own container (testcontainers-go, dockertest) cannot run here: this
       # pool has no Docker daemon, and such a test fails with "rootless Docker not found" rather
       # than testing anything. notification-core's partition-worker test did exactly that on every
