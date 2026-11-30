@@ -143,11 +143,18 @@ jobs:
         with:
           node-version: "20"
 
+      # Into this job's own directory, never `npm install -g`. A global install writes into
+      # setup-node's Node, and on the self-hosted pool that Node lives in the tool cache every
+      # runner shares, so parallel jobs rewrote the same global packages at once and one of
+      # them ran swagger-cli mid-rewrite ("swagger-cli: Permission denied", exit 126, 11-30).
       - name: Install OpenAPI validation tools
         shell: bash
         run: |
           set -euo pipefail
-          npm install -g @stoplight/spectral-cli@6.11.1 swagger-cli@4.0.4
+          tools="${RUNNER_TEMP}/openapi-tools"
+          npm install --prefix "${tools}" --no-save --no-audit --no-fund \
+            @stoplight/spectral-cli@6.11.1 swagger-cli@4.0.4
+          echo "${tools}/node_modules/.bin" >> "${GITHUB_PATH}"
 
       - name: Validate the OpenAPI document
         shell: bash
