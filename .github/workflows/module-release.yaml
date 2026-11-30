@@ -136,6 +136,8 @@ jobs:
       upstream_module: ${{ steps.id.outputs.upstream_module }}
       consumers: ${{ steps.id.outputs.consumers }}
       unorderable_consumers: ${{ steps.id.outputs.unorderable_consumers }}
+      cascade: ${{ steps.cascade.outputs.cascade }}
+      window_hours: ${{ steps.cascade.outputs.window_hours }}
     steps:
       - name: Derive identity from the immutable repository id
         id: id
@@ -169,6 +171,38 @@ jobs:
               ;;
           esac
           [[ -n "${MODULE}" ]] || { echo "::error::catalog bound this repo but declares no module path"; exit 1; }
+
+      # COALESCING. Only a module listed under immediate_modules in controls/release-cascade.yaml
+      # opens its consumers' bump PRs from this run. Every other release is left to the cascade
+      # reconcile, which opens ONE PR per consumer per window carrying every pin that became
+      # pending in it (scripts/cascade_reconcile.py). Measured 2026-11-29/30, the cascade was 41%
+      # of the CI host's time, most of it one PR CI and one main CI per consumer per release, and
+      # 17 bump PRs ran their CI only to be closed by the next release.
+      #
+      # The file is read from v1, the same ref every workflow here is called at. A file that
+      # cannot be read answers `immediate`, the cascade as it was: how fast a bump travels must
+      # never be the reason a release fails.
+      - name: Check out the cascade policy
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .release-central
+          sparse-checkout: |
+            scripts
+            controls
+
+      - name: Decide whether this release opens its consumers' bump PRs
+        id: cascade
+        env:
+          MODULE: ${{ steps.id.outputs.module_path }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --upgrade PyYAML || true
+          out="$(python3 .release-central/scripts/release_cascade_policy.py \
+            --policy .release-central/controls/release-cascade.yaml --module "${MODULE}")"
+          echo "${out}"
+          grep -E '^(cascade|window_hours)=' <<<"${out}" >> "${GITHUB_OUTPUT}"
 
   # ── CI gate ───────────────────────────────────────────────────────────────────────────────
   # This workflow verified a module and then tagged it, with no relationship to the repository's own
@@ -863,10 +897,15 @@ jobs:
   # Unconditional by design. The only condition is "was anything released", never "is this repo
   # allowed to notify" - that second question is what ENABLE_CORE_RELEASE_AUTOMATION answered
   # differently in 65 repos.
+  #
+  # The one exception is WHEN, not WHETHER: a coalesced module's consumers are still bumped, by
+  # the cascade reconcile's batch (see the resolve job's cascade step), so this job runs only for
+  # immediate modules. `!= 'coalesced'` rather than `== 'immediate'`, so an answer that is somehow
+  # missing fans out as before instead of reaching nobody.
   bump-consumers:
     name: Bump ${{ matrix.kind }} ${{ matrix.repository }}
     needs: [resolve, release]
-    if: needs.release.outputs.releasable == 'true' && needs.resolve.outputs.consumers != '[]'
+    if: needs.release.outputs.releasable == 'true' && needs.resolve.outputs.consumers != '[]' && needs.resolve.outputs.cascade != 'coalesced'
     permissions:
       contents: read
       id-token: write
@@ -949,6 +988,8 @@ jobs:
           WITHHELD: ${{ needs.resolve.outputs.unorderable_consumers }}
           VERSION: ${{ needs.release.outputs.version }}
           MODULE: ${{ needs.resolve.outputs.module_path }}
+          CASCADE: ${{ needs.resolve.outputs.cascade }}
+          WINDOW: ${{ needs.resolve.outputs.window_hours }}
         run: |
           set -euo pipefail
           echo "released ${MODULE} ${VERSION}"
@@ -970,10 +1011,24 @@ jobs:
           # release, regardless of whether the release itself was fine.
           if [[ "${CONSUMERS}" == "[]" ]]; then
             echo "no consumers declared for ${MODULE} - nothing to bump"
+          elif [[ "${CASCADE}" == "coalesced" ]]; then
+            # Not a skipped fan-out: the cascade reconcile opens the batch, and turns its own run
+            # red for a consumer it cannot bring up to date.
+            n="$(jq length <<<"${CONSUMERS}")"
+            msg="${MODULE} ${VERSION} is coalesced: its ${n} consumer(s) receive it in one batch PR each from the cascade reconcile, once the oldest release pending for that consumer is ${WINDOW} h old (controls/release-cascade.yaml)."
+            echo "::notice title=Bumps coalesced::${msg}"
+            {
+              echo "### ${MODULE} ${VERSION}: consumers bumped by the coalesced batch"
+              echo
+              echo "${msg}"
+              echo
+              jq -r '.[] | "- \(.repository)"' <<<"${CONSUMERS}"
+            } >> "${GITHUB_STEP_SUMMARY}"
           elif [[ "${RESULT}" != "success" ]]; then
             echo "::error::fan-out result was '${RESULT}'. ${MODULE} ${VERSION} is published but at" \
-                 "least one consumer was not bumped, so it will keep building against the old" \
-                 "version. Re-run this job to retry the bump."
+                 "least one consumer was not bumped cleanly: either no PR could be made (the pin" \
+                 "would not resolve), or its PR is open with a failed gate, auto-merge withheld and" \
+                 "labelled bump-gates-failed. The failed job names which. Re-run it once fixed."
             exit 1
           else
             echo "every consumer the artifact graph declares was bumped"

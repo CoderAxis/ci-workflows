@@ -27,6 +27,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "bump-module-pin"))
 
 from resolve_service_identity import resolve  # noqa: E402
 
@@ -480,6 +481,301 @@ def test_bump_test_steps_are_not_a_deployment() -> None:
     check("Contract gate: off-cluster (hosted runner) it passes too", proc.returncode, 0)
 
 
+
+# ── coalescing (controls/release-cascade.yaml) ───────────────────────────────────────────────
+# A release of a module that is not on the immediate list opens no PR itself; the cascade
+# reconcile opens ONE PR per consumer per window carrying every pin pending in it. These run the
+# real planner (cascade_reconcile.plan) against a stubbed GitHub API and the real policy file.
+
+POLICY_FILE = HERE.parent / "controls" / "release-cascade.yaml"
+RELEASE_WF = HERE.parent / ".github" / "workflows" / "module-release.yaml"
+RECONCILE_WF = HERE.parent / ".github" / "workflows" / "cascade-reconcile.yaml"
+T0 = "2026-11-30T00:00:00+00:00"
+
+
+def at(hours: float) -> "datetime":
+    from datetime import datetime, timedelta
+    return datetime.fromisoformat(T0) + timedelta(hours=hours)
+
+
+def iso(hours: float) -> str:
+    return at(hours).isoformat().replace("+00:00", "Z")
+
+
+class CascadeApi:
+    """Tags, GitHub Releases (tag -> hours after T0), go.mod per repo, and bump branches."""
+
+    def __init__(self, releases: dict[str, dict[str, float]], gomods: dict[str, str],
+                 branches: dict[str, dict[str, tuple[str, float]]] | None = None):
+        self.releases, self.gomods, self.branches = releases, gomods, branches or {}
+
+    def get(self, owner, path, raw=False):
+        repo = path.split("/")[3]
+        if "/git/matching-refs/tags/" in path:
+            return [{"ref": f"refs/tags/{t}"} for t in self.releases.get(repo, {})]
+        if "/releases?" in path:
+            return [{"tag_name": t, "published_at": iso(h)} for t, h in self.releases.get(repo, {}).items()]
+        if "/git/matching-refs/heads/chore/bump-" in path:
+            return [{"ref": f"refs/heads/{b}", "object": {"sha": f"sha-{b}"}}
+                    for b in self.branches.get(repo, {})]
+        if "/commits/sha-" in path:
+            branch = path.split("/commits/sha-", 1)[1]
+            return {"commit": {"committer": {"date": iso(self.branches[repo][branch][1])}}}
+        if path.endswith("/contents/go.mod"):
+            return self.gomods.get(repo)
+        if "/contents/go.mod?ref=sha-" in path:
+            import urllib.parse
+            branch = urllib.parse.unquote(path.split("?ref=sha-", 1)[1])
+            return self.branches[repo][branch][0]
+        return None
+
+
+def cascade_graph() -> dict:
+    def node(name, typ, module=None):
+        n = {"name": name, "type": typ, "service": "svc",
+             "repository": {"organization": "coderaxis" if module else "InboxxHQ-CoderAxis", "name": name}}
+        if module:
+            n["module_path"] = module
+        return n
+    return {
+        "nodes": {
+            "platform-contracts-go": node("platform-contracts-go", "shared-library",
+                                          "github.com/coderaxis/platform-contracts-go"),
+            "org-core": node("org-core", "core", "github.com/coderaxis/org-core"),
+            "ai-core": node("ai-core", "core", "github.com/coderaxis/ai-core"),
+            "svc": node("svc", "deployable"),
+        },
+        "consumers": {"platform-contracts-go": ["org-core", "svc"], "org-core": ["svc"], "ai-core": ["svc"]},
+        "release_order": [["platform-contracts-go"], ["org-core", "ai-core"], ["svc"]],
+        "unorderable": [],
+    }
+
+
+SVC_GOMOD = ("module github.com/InboxxHQ-CoderAxis/svc\n\nrequire (\n"
+             "\tgithub.com/coderaxis/platform-contracts-go v0.10.0\n"
+             "\tgithub.com/coderaxis/org-core v0.5.0\n"
+             "\tgithub.com/coderaxis/ai-core v0.70.0\n)\n")
+
+
+def coalesce_plan(releases: dict, hours: float, branches: dict | None = None, **kw) -> dict:
+    import cascade_reconcile as cr
+    import release_cascade_policy as rcp
+    api = CascadeApi(releases, {"svc": SVC_GOMOD}, branches)
+    return cr.plan(cascade_graph(), api, {"svc"}, policy=rcp.load(POLICY_FILE), now=at(hours), **kw)
+
+
+def svc_rows(result: dict) -> dict[str, dict]:
+    return {b["lane"]: b for b in result["bumps"] if b["name"] == "svc"}
+
+
+def test_coalescing_policy_file() -> None:
+    print("\ncoalescing: the policy file is the one config value both readers use")
+    import release_cascade_policy as rcp
+    pol = rcp.load(POLICY_FILE)
+    check("the window is 4 h", pol.window_hours, 4.0)
+    check("ai-core is immediate (agent fixes gated on dev ride on it)",
+          pol.is_immediate("github.com/coderaxis/ai-core"), True)
+    check("...compared case-insensitively", pol.is_immediate("github.com/CoderAxis/ai-core"), True)
+    check("platform-contracts-go is coalesced", pol.is_immediate("github.com/coderaxis/platform-contracts-go"), False)
+    check("ai-core-postgres is not ai-core", pol.is_immediate("github.com/coderaxis/ai-core-postgres"), False)
+
+    bad = pathlib.Path(tempfile.mkdtemp()) / "p.yaml"
+    for text, why in (("coalesce_window_hours: 0\nimmediate_modules: []\n", "a zero window"),
+                      ("coalesce_window_hours: 4\n", "a missing immediate list"),
+                      ("coalesce_window_hours: 4\nimmediate_modules: [ai-core]\n", "a short module name")):
+        bad.write_text(text, encoding="utf-8")
+        try:
+            rcp.load(bad)
+            check(f"load() refuses {why}", "accepted", "refused")
+        except ValueError:
+            check(f"load() refuses {why}", "refused", "refused")
+
+    def cli(policy: pathlib.Path, module: str) -> str:
+        return subprocess.run([sys.executable, str(HERE / "release_cascade_policy.py"),
+                               "--policy", str(policy), "--module", module],
+                              capture_output=True, text=True).stdout
+    check("the CLI answers coalesced for a library",
+          "cascade=coalesced" in cli(POLICY_FILE, "github.com/coderaxis/platform-contracts-go"), True)
+    check("the CLI answers immediate for ai-core",
+          "cascade=immediate" in cli(POLICY_FILE, "github.com/coderaxis/ai-core"), True)
+    out = cli(bad.parent / "missing.yaml", "github.com/coderaxis/platform-contracts-go")
+    check("an unreadable policy fans out at once, as before coalescing, and warns",
+          ("cascade=immediate" in out, "::warning::" in out), (True, True))
+
+
+def test_coalescing_window() -> None:
+    print("\ncoalescing: one PR per consumer per window, carrying every pending pin")
+    contracts = {"v0.10.0": -100, "v0.11.0": 0.0}
+    org = {"v0.5.0": -100, "v0.6.0": 1.0}
+    ai = {"v0.70.0": -100}
+    rel = {"platform-contracts-go": contracts, "org-core": org, "ai-core": ai}
+
+    r = coalesce_plan(rel, 3.0)
+    check("two non-immediate releases inside 4 h: no PR yet", svc_rows(r), {})
+    held = {h["name"]: h for h in r["held"]}.get("svc", {})
+    check("...the consumer is reported as held, with both pins pending",
+          sorted(m.split()[0] for m in held.get("moves", [])), ["org-core", "platform-contracts-go"])
+    check("...and when it opens: 4 h after the OLDEST pending release",
+          held.get("due"), at(4.0).isoformat())
+
+    r = coalesce_plan(rel, 4.0)
+    batch = svc_rows(r).get("batch", {})
+    check("at 4 h the batch opens as ONE row", len(r["bumps"]), 1)
+    check("...carrying both pins, most upstream first",
+          batch.get("moves"), ["platform-contracts-go v0.10.0 -> v0.11.0", "org-core v0.5.0 -> v0.6.0"])
+    check("...the primary names the branch, the other is a companion",
+          (batch.get("module"), batch.get("version"), batch.get("companions")),
+          ("github.com/coderaxis/platform-contracts-go", "v0.11.0", "github.com/coderaxis/org-core@v0.6.0"))
+    check("...and its note says it is coalesced and since when",
+          "Coalesced bump" in batch.get("note", "") and "platform-contracts-go` v0.11.0" in batch.get("note", ""),
+          True)
+
+    r = coalesce_plan(rel, 30.0)
+    check("a pending batch older than 4 h opens", "batch" in svc_rows(r), True)
+
+    # Superseded inside the window: v0.12.0 lands an hour after v0.11.0. The batch carries the
+    # newest only, once, and the window still runs from v0.11.0, the first pending release.
+    rel2 = {**rel, "platform-contracts-go": {**contracts, "v0.12.0": 1.5}}
+    check("a newer release inside the window does not restart it",
+          {h["name"]: h["due"] for h in coalesce_plan(rel2, 3.9)["held"]}.get("svc"), at(4.0).isoformat())
+    batch = svc_rows(coalesce_plan(rel2, 4.0)).get("batch", {})
+    check("a superseded version inside a batch is replaced, not duplicated",
+          [m for m in batch.get("moves", []) if m.startswith("platform-contracts-go")],
+          ["platform-contracts-go v0.10.0 -> v0.12.0"])
+
+    check("flush opens a batch before its window", "batch" in svc_rows(coalesce_plan(rel, 0.5, flush=True)), True)
+
+
+def test_coalescing_immediate() -> None:
+    print("\ncoalescing: an immediate module opens at once, in a PR of its own")
+    rel = {"platform-contracts-go": {"v0.10.0": -100, "v0.11.0": 0.0},
+           "org-core": {"v0.5.0": -100},
+           "ai-core": {"v0.70.0": -100, "v0.71.0": 0.5}}
+    r = coalesce_plan(rel, 0.6)
+    rows = svc_rows(r)
+    check("ai-core released 6 minutes ago: its row is planned now", "immediate" in rows, True)
+    check("...moving ai-core alone (the batch never rides on it, nor it on the batch)",
+          rows.get("immediate", {}).get("moves"), ["ai-core v0.70.0 -> v0.71.0"])
+    check("...while the pending library pin keeps waiting for its window",
+          ("batch" in rows, [h["name"] for h in r["held"]]), (False, ["svc"]))
+    rows = svc_rows(coalesce_plan(rel, 4.0))
+    check("when the batch opens it carries no immediate module",
+          [m.split()[0] for m in rows.get("batch", {}).get("moves", [])], ["platform-contracts-go"])
+
+    # The release fan-out already opened ai-core's PR: a fresh branch carries it, so the planner
+    # leaves it alone rather than re-pushing it and restarting its CI.
+    fan_out = {"svc": {"chore/bump-ai-core-v0.71.0": (SVC_GOMOD.replace("ai-core v0.70.0", "ai-core v0.71.0"), 0.55)}}
+    check("an immediate PR already open (fresh branch) is not re-made",
+          "immediate" in svc_rows(coalesce_plan(rel, 0.6, branches=fan_out)), False)
+
+
+def test_coalescing_inflight() -> None:
+    print("\ncoalescing: an open batch is left alone, and the next release waits a window of its own")
+    contracts = {"v0.10.0": -100, "v0.11.0": 0.0}
+    rel = {"platform-contracts-go": contracts, "org-core": {"v0.5.0": -100}, "ai-core": {"v0.70.0": -100}}
+    open_batch = {"svc": {"chore/bump-platform-contracts-go-v0.11.0":
+                          (SVC_GOMOD.replace("contracts-go v0.10.0", "contracts-go v0.11.0"), 4.0)}}
+    r = coalesce_plan(rel, 5.0, branches=open_batch)
+    check("every lagging pin already in a fresh bump branch: nothing is re-pushed",
+          (svc_rows(r), any(i.startswith("svc:") for i in r["inflight"])), ({}, True))
+
+    rel2 = {**rel, "platform-contracts-go": {**contracts, "v0.12.0": 4.5}}
+    r = coalesce_plan(rel2, 6.0, branches=open_batch)
+    check("a release newer than the open batch starts its own window (no re-open every pass)",
+          ({h["name"]: h["due"] for h in r["held"]}.get("svc"), svc_rows(r)), (at(8.5).isoformat(), {}))
+    rows = svc_rows(coalesce_plan(rel2, 8.5, branches=open_batch))
+    check("...and at its window the new batch carries it, superseding the open one",
+          rows.get("batch", {}).get("version"), "v0.12.0")
+
+    stale = {"svc": {"chore/bump-platform-contracts-go-v0.11.0":
+                     (SVC_GOMOD.replace("contracts-go v0.10.0", "contracts-go v0.11.0"), -30.0)}}
+    check("a bump branch older than --fresh-hours no longer counts: a stuck batch is rebuilt",
+          "batch" in svc_rows(coalesce_plan(rel, 5.0, branches=stale)), True)
+
+    import cascade_reconcile as cr
+    import release_cascade_policy as rcp
+
+    class NoReleaseTimes(CascadeApi):
+        def get(self, owner, path, raw=False):
+            return None if "/releases?" in path else super().get(owner, path, raw)
+
+    r = cr.plan(cascade_graph(), NoReleaseTimes(rel, {"svc": SVC_GOMOD}), {"svc"},
+                policy=rcp.load(POLICY_FILE), now=at(0.5))
+    check("a release time that cannot be read never holds a consumer back",
+          "batch" in svc_rows(r), True)
+    check("(control) the same plan with release times holds it",
+          "batch" in svc_rows(coalesce_plan(rel, 0.5)), False)
+
+
+def test_coalescing_branch_prefix() -> None:
+    print("\ncoalescing: bump PRs keep the chore/bump- prefix tooling finds them by")
+    import supersede as sp  # bump-module-pin/supersede.py, on sys.path below
+    rel = {"platform-contracts-go": {"v0.10.0": -100, "v0.11.0": 0.0, "v0.12.0": 1.0},
+           "org-core": {"v0.5.0": -100, "v0.6.0": 1.0}, "ai-core": {"v0.70.0": -100}}
+    batch = svc_rows(coalesce_plan(rel, 5.0)).get("batch", {})
+    action = yaml_load(BUMP_ACTION)
+    cpr = next(st for st in action["runs"]["steps"] if st.get("id") == "cpr")
+    branch = cpr["with"]["branch"].replace("${{ inputs.short }}", batch.get("short", "?")) \
+                                  .replace("${{ inputs.version }}", batch.get("version", "?"))
+    check("a batch's branch is chore/bump-<most upstream module>-<its version>",
+          branch, "chore/bump-platform-contracts-go-v0.12.0")
+    moves = [(batch["short"], batch["version"])] + [
+        (c.split("@")[0].rsplit("/", 1)[-1], c.split("@")[1]) for c in batch["companions"].split()]
+    out = sp.decide([{"number": 7, "headRefName": "chore/bump-platform-contracts-go-v0.11.0"},
+                     {"number": 8, "headRefName": "chore/bump-org-core-v0.5.1"},
+                     {"number": 9, "headRefName": "chore/bump-ai-core-v0.70.1"}], moves, branch)
+    check("...so supersede closes the older batch and an older single bump of a companion, and "
+          "never the immediate module's PR",
+          out, ["close 7 platform-contracts-go v0.11.0", "close 8 org-core v0.5.1"])
+
+
+def yaml_load(path: pathlib.Path):
+    import yaml
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def test_coalescing_workflow_wiring() -> None:
+    print("\ncoalescing: the workflows ask the policy, and only immediate releases fan out")
+    wf = yaml_load(RELEASE_WF)
+    jobs = wf["jobs"]
+    check("resolve exposes the cascade decision",
+          jobs["resolve"]["outputs"].get("cascade"), "${{ steps.cascade.outputs.cascade }}")
+    step = next(st for st in jobs["resolve"]["steps"] if st.get("id") == "cascade")
+    check("...read from the policy file through the one reader",
+          ("release_cascade_policy.py" in step["run"], "controls/release-cascade.yaml" in step["run"]),
+          (True, True))
+    check("bump-consumers runs unless the release is coalesced (a missing answer fans out)",
+          "needs.resolve.outputs.cascade != 'coalesced'" in jobs["bump-consumers"]["if"], True)
+    report = jobs["fan-out-report"]["steps"][0]
+    check("the fan-out report treats a coalesced release as handed over, not as failed",
+          ('CASCADE: ${{ needs.resolve.outputs.cascade }}' in yaml_dump_env(report),
+           '"${CASCADE}" == "coalesced"' in report["run"]), (True, True))
+    check("no new permission on any module-release job (callers cap the token at load time)",
+          {k: v.get("permissions") for k, v in jobs.items()},
+          {"resolve": {"contents": "read", "id-token": "write"},
+           "ci-gate": {"contents": "read", "actions": "read"},
+           "release": {"contents": "write", "id-token": "write", "attestations": "write", "actions": "read"},
+           "bump-consumers": {"contents": "read", "id-token": "write"},
+           "fan-out-report": None})
+    check("...nor at workflow level", wf["permissions"], {"contents": "read", "actions": "read"})
+
+    rec = yaml_load(RECONCILE_WF)
+    plan_steps = rec["jobs"]["plan"]["steps"]
+    co = next(st for st in plan_steps if st.get("name") == "Check out the planner")
+    check("the reconcile checks out controls/ for the policy", "controls" in co["with"]["sparse-checkout"], True)
+    pl = next(st for st in plan_steps if st.get("id") == "plan")
+    check("...and passes it to the planner", "--policy .reconcile-central/controls/release-cascade.yaml" in pl["run"], True)
+    check("reconcile permissions are unchanged",
+          (rec["permissions"], {k: v.get("permissions") for k, v in rec["jobs"].items()}),
+          ({}, {"plan": {"contents": "read", "id-token": "write"},
+                "bump": {"contents": "read", "id-token": "write"},
+                "frontends": {"contents": "read", "id-token": "write"},
+                "report": None}))
+
+
+def yaml_dump_env(step: dict) -> str:
+    return "\n".join(f"{k}: {v}" for k, v in (step.get("env") or {}).items())
+
 def main() -> int:
     print("release cascade: dependency DAG derivation")
     test_fan_out_downward()
@@ -489,6 +785,12 @@ def main() -> int:
     test_pin_policy()
     test_bump_regenerates_openapi_contract()
     test_bump_test_steps_are_not_a_deployment()
+    test_coalescing_policy_file()
+    test_coalescing_window()
+    test_coalescing_immediate()
+    test_coalescing_inflight()
+    test_coalescing_branch_prefix()
+    test_coalescing_workflow_wiring()
 
     print()
     if failures:

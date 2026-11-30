@@ -24,6 +24,17 @@ name: Cascade reconcile (reusable)
 # release bot's reach does not grow: the same writes, to the same consumers. Before this, a new
 # advisory turned service-ci's vulnerabilities job red, the image was never built, and every
 # repository waited for a person to bump it by hand (2026-10-09, 10-29, 11-07, 11-23).
+#
+# COALESCING. This is also the path, and the only one, by which a release of a module NOT listed
+# under immediate_modules in controls/release-cascade.yaml reaches its consumers: module-release
+# fans out bump PRs itself only for immediate modules. The planner holds a consumer's batch until
+# the oldest release it would carry is coalesce_window_hours old, then opens ONE PR with every
+# pending pin; immediate modules get a row of their own at once. So a consumer receives at most
+# one batch PR per window, and the batch is only as prompt as this workflow's schedule: the
+# window is honoured to within one interval of the caller's cron, which therefore wants to be
+# hourly (core-docs .github/workflows/cascade-reconcile.yaml). Vulnerability fixes are NOT
+# coalesced: they are planned and opened on every run, as before. A dispatch with `flush` opens
+# every pending batch now.
 
 on:
   workflow_call:
@@ -68,6 +79,11 @@ on:
         required: false
         type: boolean
         default: true
+      flush:
+        description: "Open every pending coalesced batch now, ignoring controls/release-cascade.yaml's window."
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -110,19 +126,29 @@ jobs:
           repository: coderaxis/ci-workflows
           ref: v1
           path: .reconcile-central
-          sparse-checkout: scripts
+          # controls/ carries release-cascade.yaml: which modules are immediate and the window.
+          sparse-checkout: |
+            scripts
+            controls
 
       - name: Plan
         id: plan
         env:
           TOKENS_FILE: ${{ steps.read.outputs.tokens-file }}
           ONLY: ${{ inputs.only }}
+          FLUSH: ${{ inputs.flush }}
         run: |
           set -euo pipefail
           out="${RUNNER_TEMP}/reconcile"
+          # The policy file is YAML. Present on the pool already; installed if not, the way
+          # bump-module-pin installs it for the pin policy.
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --upgrade PyYAML
+          flush_args=()
+          if [[ "${FLUSH}" == "true" ]]; then flush_args=(--flush); fi
           python3 .reconcile-central/scripts/cascade_reconcile.py \
             --graph .reconcile-catalog/generated/artifact-graph/artifact-graph.generated.json \
-            --tokens "${TOKENS_FILE}" --out "${out}" --only "${ONLY}"
+            --tokens "${TOKENS_FILE}" --out "${out}" --only "${ONLY}" \
+            --policy .reconcile-central/controls/release-cascade.yaml "${flush_args[@]}"
           cat "${out}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
           echo '[]' > "${out}/vulns.json"
           echo "out=${out}" >> "${GITHUB_OUTPUT}"
@@ -152,7 +178,7 @@ jobs:
 
       # One matrix for both, because a matrix cannot be fed from two outputs. GitHub refuses a
       # matrix of more than 256 jobs outright, which would bump nothing at all, so a run takes the
-      # first 250 rows (platform bumps first) and the next run, six hours later, takes the rest.
+      # first 250 rows (platform bumps first) and the next run takes the rest.
       - name: Hand the bumps to the bump job
         id: merge
         env:
@@ -171,7 +197,8 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
   bump:
-    name: Bump ${{ matrix.name }}
+    # lane: `immediate` or `batch` for a platform row, absent for a vulnerability fix.
+    name: Bump ${{ matrix.name }} (${{ matrix.lane || 'vulnerability fix' }})
     needs: plan
     if: ${{ !inputs.dry_run && needs.plan.outputs.bumps != '[]' }}
     runs-on: inboxxhq-ci

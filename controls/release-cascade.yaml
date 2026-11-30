@@ -1,0 +1,29 @@
+# When a library release reaches its consumers: at once, or coalesced into one PR per consumer.
+#
+# Read by .github/workflows/module-release.yaml (does a release open its consumers' bump PRs
+# itself?) and by scripts/cascade_reconcile.py (is a consumer's batch due yet?), both through
+# scripts/release_cascade_policy.py, so the two can never disagree about a module.
+#
+# WHY COALESCE. Measured over 2026-11-29T12Z..11-30T12Z, the release cascade was 41% of the
+# self-hosted CI host's time: 891 job-min of release bump jobs, 4,415 of bump-PR CI and 4,349 of
+# main CI after bump merges. platform-contracts-go alone made 5 releases x 62 consumers (5,736
+# min, 24%), and 17 bump PRs were closed unmerged after their CI ran because a newer release
+# superseded them (705 min). One PR per consumer per window that carries every pending pin pays
+# for one PR CI and one main CI instead of one per release; simulated over the same day, a 4 h
+# window saves about 3,500 job-min/day.
+#
+# WHAT IT TRADES. Per-version isolation (a batch that goes red names several modules, not one)
+# and up to `coalesce_window_hours` of propagation lag, plus up to one reconcile interval, for
+# every module NOT listed under immediate_modules.
+
+# A consumer's batch PR opens once the OLDEST pin it would move has been released for this long.
+# Every newer release that lands meanwhile joins the same PR, at its newest version only.
+coalesce_window_hours: 4
+
+# Modules whose release still opens a bump PR in every consumer right away, exactly as before
+# coalescing. Full module paths, compared case-insensitively.
+immediate_modules:
+  # The agents' fixes being gated on dev ride on ai-core releases; a 4 h wait would hold every
+  # one of them back for no saving worth having (ai-core's own bumps were 127 of the 891 bump-job
+  # minutes and reach a handful of consumers).
+  - github.com/coderaxis/ai-core

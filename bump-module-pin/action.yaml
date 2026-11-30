@@ -1,8 +1,12 @@
 name: Bump a module pin and open a PR
 description: >-
-  Move one Go module pin in a target repository to a released version, prove the result builds
-  and passes its suites, and open (and usually auto-merge) the pull request. Everything the bump
-  needs is passed in, so this runs equally well inside the consumer repository or from the
+  Move one Go module pin (and any companions) in a target repository to a released version, and
+  open (and usually auto-merge) the pull request. Where the target's main requires status checks,
+  those checks on the PR are what test the bump; where it requires none, this action builds and
+  runs the unit and contract suites itself first, because auto-merge would otherwise not wait for
+  anything. A failed gate never means "no PR": the PR is opened with auto-merge withheld and a
+  label saying why, so the failure is visible where the consumer's owners look. Everything the
+  bump needs is passed in, so this runs equally well inside the consumer repository or from the
   central release that is pushing the bump into it.
 
   This exists as a composite action rather than a reusable workflow because the central release
@@ -50,15 +54,17 @@ inputs:
       Further `module@version` pins moved in the SAME change, whitespace-separated. A core and its
       -postgres adapter often only build together (the adapter implements the core's ports), so
       moving one alone fails the gates below for a reason that is not a defect. The cascade
-      reconciler passes every lagging platform module of a consumer here; the release fan-out
-      leaves it empty. The guard, branch and title still name `module`; every companion is
-      gated, listed in the PR body and counted by the tier rule exactly like it.
+      reconciler passes every other module of a consumer's coalesced batch here (see
+      controls/release-cascade.yaml); the release fan-out leaves it empty. The guard, branch and
+      title still name `module` (the title adds "and N more"); every companion is gated, listed
+      in the PR body and counted by the tier rule exactly like it.
     required: false
     default: ""
   note:
     description: >-
       Markdown appended to the PR body, saying why this bump exists when the version alone does not:
-      the cascade reconcile's vulnerability fixes name the advisories each move closes.
+      the cascade reconcile's vulnerability fixes name the advisories each move closes, and its
+      coalesced batches say they are one and since when the oldest release has waited.
     required: false
     default: ""
 
@@ -112,6 +118,15 @@ runs:
           done
           echo "MOVES_EOF"
         } >> "${GITHUB_OUTPUT}"
+        # A coalesced batch is named after its most upstream module, so the title says how many
+        # more it carries; the body lists every one. The title still starts "chore(deps): bump
+        # <short> to <version>", which is what anything matching bump commits reads.
+        read -r -a extra_mods <<<"${COMPANIONS}"
+        if (( ${#extra_mods[@]} > 0 )); then
+          echo "title_suffix= and ${#extra_mods[@]} more" >> "${GITHUB_OUTPUT}"
+        else
+          echo "title_suffix=" >> "${GITHUB_OUTPUT}"
+        fi
 
         if [[ -z "${current}" ]]; then
           echo "::notice::${MODULE} is not yet a direct requirement; proceeding to add it"
@@ -146,6 +161,53 @@ runs:
           while read -r _ pr short v; do
             echo "::notice::open #${pr} already moves ${short} to ${v}, past this bump; skipping"
           done <<<"${newer}"
+        fi
+
+    # WHERE THE BUMP IS TESTED. This action used to build the target and run its unit and contract
+    # suites here, and open the PR only when they passed. Two things were wrong with that:
+    #
+    #   - It was silent on failure. A red suite opened no PR; the only trace was a red job in the
+    #     LIBRARY's release run, which the consumer's owners never see. It hid ai-service's bumps
+    #     twice on 2026-11-30.
+    #   - Where the consumer's main requires status checks (all 44 service deployables and
+    #     ai-core: `ci / CI passed`), the PR's own CI runs the same build-test job anyway, and
+    #     auto-merge waits for it. The in-job run was a second copy on the same overloaded host.
+    #
+    # It is not redundant everywhere, though: 86 Go repositories (the CoderAxis cores, adapters
+    # and shared libraries, 2026-11-30) require no check on main, and there `gh pr merge --auto`
+    # merges at once, before any CI has run (README, "ci-passed"). For them this job's suites are
+    # the only gate auto-merge has, so they stay.
+    #
+    # So the target's own branch rules decide. Anything this step cannot read counts as "no
+    # required checks": testing here when it was not needed costs minutes, while skipping it when
+    # it was needed merges an untested bump.
+    - name: Decide whether this job or the PR's required checks test the bump
+      id: verify
+      if: steps.guard.outputs.skip != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TARGET: ${{ inputs.target-repository }}
+        BASE: ${{ inputs.base-branch }}
+      run: |
+        set -euo pipefail
+        # Rulesets (how the fleet requires checks), then classic branch protection, which needs an
+        # admin read the release bot may lack; either answer suffices, a refusal is "none".
+        checks="$(gh api "repos/${TARGET}/rules/branches/${BASE}" \
+          --jq '[.[] | select(.type == "required_status_checks")
+                     | .parameters.required_status_checks[].context] | join(", ")' 2>/dev/null || true)"
+        if [[ -z "${checks}" ]]; then
+          checks="$(gh api "repos/${TARGET}/branches/${BASE}/protection/required_status_checks" \
+            --jq '[.checks[].context] | join(", ")' 2>/dev/null || true)"
+        fi
+        if [[ -n "${checks}" ]]; then
+          echo "in_job=false" >> "${GITHUB_OUTPUT}"
+          echo "checks=${checks}" >> "${GITHUB_OUTPUT}"
+          echo "::notice::${TARGET} ${BASE} requires ${checks}; the PR's own CI tests this bump and auto-merge waits for it"
+        else
+          echo "in_job=true" >> "${GITHUB_OUTPUT}"
+          echo "checks=" >> "${GITHUB_OUTPUT}"
+          echo "::notice::${TARGET} ${BASE} requires no status checks, so auto-merge would not wait for CI; testing the bump here first"
         fi
 
     - uses: actions/setup-go@v5
@@ -198,7 +260,21 @@ runs:
         # shellcheck disable=SC2086 # COMPANIONS is a whitespace-separated list by contract
         GOWORK=off go get "${MODULE}@${VERSION}" ${COMPANIONS}
         GOWORK=off go mod tidy
-        GOWORK=off go build ./...
+
+    # The gates below (build, unit, contract, pin policy) are continue-on-error and collected by
+    # the "Collect the gate results" step: a failure still opens the PR, with auto-merge withheld,
+    # and then fails this job. Only a pin that cannot be resolved at all (the step above) opens
+    # nothing, because then there is no change to show.
+    - name: Build against the new pin
+      id: build
+      if: steps.guard.outputs.skip != 'true' && steps.verify.outputs.in_job == 'true'
+      continue-on-error: true
+      shell: bash
+      working-directory: ${{ inputs.target-path }}
+      env:
+        GOPRIVATE: github.com/coderaxis/*,github.com/inboxxhq-coderaxis/*
+        GONOSUMDB: github.com/coderaxis/*
+      run: GOWORK=off go build ./...
 
     # A module release can change the DTOs, operation registry or canonical common.v1 components a
     # consumer's spec is generated from, so the committed spec can be stale the moment the pin
@@ -237,7 +313,9 @@ runs:
         fi
 
     - name: Test against the new pin
-      if: steps.guard.outputs.skip != 'true'
+      id: unit
+      if: steps.guard.outputs.skip != 'true' && steps.verify.outputs.in_job == 'true'
+      continue-on-error: true
       shell: bash
       working-directory: ${{ inputs.target-path }}
       env:
@@ -268,7 +346,9 @@ runs:
         [[ ${#pkgs[@]} -eq 0 ]] || GOWORK=off go test "${pkgs[@]}" -count=1 -timeout 30m
 
     - name: Contract gate
-      if: steps.guard.outputs.skip != 'true'
+      id: contract
+      if: steps.guard.outputs.skip != 'true' && steps.verify.outputs.in_job == 'true'
+      continue-on-error: true
       shell: bash
       working-directory: ${{ inputs.target-path }}
       env:
@@ -303,8 +383,11 @@ runs:
           scripts
           controls
 
+    # Cheap (no build), so it runs whichever side tests the bump.
     - name: Platform module pin policy
+      id: policy
       if: steps.guard.outputs.skip != 'true'
+      continue-on-error: true
       shell: bash
       working-directory: ${{ inputs.target-path }}
       env:
@@ -331,6 +414,34 @@ runs:
       shell: bash
       run: rm -rf "${{ github.workspace }}/.bump-central"
 
+    - name: Collect the gate results
+      id: gates
+      if: steps.guard.outputs.skip != 'true'
+      shell: bash
+      env:
+        IN_JOB: ${{ steps.verify.outputs.in_job }}
+        CHECKS: ${{ steps.verify.outputs.checks }}
+        BUILD: ${{ steps.build.outcome }}
+        UNIT: ${{ steps.unit.outcome }}
+        CONTRACT: ${{ steps.contract.outcome }}
+        POLICY: ${{ steps.policy.outcome }}
+      run: |
+        set -euo pipefail
+        failed=()
+        [[ "${BUILD}" != "failure" ]] || failed+=("build")
+        [[ "${UNIT}" != "failure" ]] || failed+=("unit-tests")
+        [[ "${CONTRACT}" != "failure" ]] || failed+=("contract-tests")
+        [[ "${POLICY}" != "failure" ]] || failed+=("pin-policy")
+        echo "failed=${failed[*]}" >> "${GITHUB_OUTPUT}"
+        if (( ${#failed[@]} > 0 )); then
+          verdict="**A gate failed in the bump job: ${failed[*]}.** This PR is open so the failure is visible here, with auto-merge withheld and the \`bump-gates-failed\` label. The bump job's log has the output; this PR's own CI runs the same suites."
+        elif [[ "${IN_JOB}" == "true" ]]; then
+          verdict="This repository's main requires no status checks, so auto-merge would not wait for CI: the bump job built these pins and ran the unit and contract suites and the platform pin policy against them before opening this PR."
+        else
+          verdict="The platform pin policy holds. Build, unit and contract suites run as this PR's required checks (${CHECKS}), and auto-merge waits for them."
+        fi
+        echo "verdict=${verdict}" >> "${GITHUB_OUTPUT}"
+
     - name: Close superseded bump PRs for this module
       id: supersede
       if: steps.guard.outputs.skip != 'true'
@@ -345,6 +456,7 @@ runs:
         COMPANIONS: ${{ inputs.companions }}
         NEW_BRANCH: chore/bump-${{ inputs.short }}-${{ inputs.version }}
         SUPERSEDE: ${{ github.action_path }}/supersede.py
+        GATES_FAILED: ${{ steps.gates.outputs.failed }}
       run: |
         set -euo pipefail
         # Leaving them open produces a stack of PRs for the same module at different versions,
@@ -366,9 +478,15 @@ runs:
           done
           exit 0
         fi
+        # A bump whose gates failed replaces nothing: the older PR may still be the one that merges,
+        # and closing it for a red one would trade a working bump for a broken one.
         while read -r kind pr rest; do
           case "${kind}" in
             close)
+              if [[ -n "${GATES_FAILED}" ]]; then
+                echo "::notice::left #${pr} open (${rest}): this bump's gates failed (${GATES_FAILED})"
+                continue
+              fi
               echo "closing superseded #${pr} (${rest})"
               gh pr close "${pr}" --repo "${TARGET}" --delete-branch \
                 --comment "Superseded by ${NEW_BRANCH}." || true ;;
@@ -418,8 +536,8 @@ runs:
         labels: |
           dependencies
           core-modules
-        title: "chore(deps): bump ${{ inputs.short }} to ${{ inputs.version }}"
-        commit-message: "chore(deps): bump ${{ inputs.short }} to ${{ inputs.version }}"
+        title: "chore(deps): bump ${{ inputs.short }} to ${{ inputs.version }}${{ steps.guard.outputs.title_suffix }}"
+        commit-message: "chore(deps): bump ${{ inputs.short }} to ${{ inputs.version }}${{ steps.guard.outputs.title_suffix }}"
         body: |
           Automated bump from the central release cascade.
 
@@ -437,9 +555,10 @@ runs:
           ${{ steps.guard.outputs.moves }}
           ```
 
-          The pins build, the unit and contract suites pass against them, and the platform pin
-          policy holds. Patch and minor bumps, 0.x minors included, auto-merge once required
-          checks are green; only a move across a major version (v0 to v1 and up) is labelled for
+          ${{ steps.gates.outputs.verdict }}
+
+          Patch and minor bumps, 0.x minors included, auto-merge once required checks are green;
+          a move across a major version (v0 to v1 and up), or a failed gate, is labelled for
           review instead.
 
           ${{ inputs.note }}
@@ -454,11 +573,12 @@ runs:
     # that rule withheld every feature release from every consumer: by 2026-11-18, 86 bump PRs
     # sat open (the oldest from 2026-08-09) and all 44 deployables lagged at least one core, e.g.
     # 33 still on platform-contracts-go v0.83.0 against v0.146.0. The version number cannot say
-    # whether THIS consumer is affected; the gates above can, and this PR exists only because
-    # they passed: the consumer compiles against the new pins, its unit and contract suites pass,
-    # and the pin policy holds. A breaking change that touches this consumer fails them, opens no
-    # PR and turns the release run red, which is the loud failure a person must act on. One that
-    # does not touch it lands on the first environment, and promotion still gates the rest.
+    # whether THIS consumer is affected; the gates can: the consumer's own required checks on this
+    # PR, or, where main requires none, the suites the bump job ran before opening it. A breaking
+    # change that touches this consumer fails them, and the PR stays open and red (or, from the
+    # in-job suites, labelled bump-gates-failed with auto-merge withheld) where the consumer's
+    # owners see it. One that does not touch it lands on the first environment, and promotion
+    # still gates the rest.
     #
     # Withheld for review: a move across a MAJOR version (v0 to v1, or later majors). That is a
     # deliberate stability commitment by the module's owner, dispatched by hand, never a side
@@ -472,8 +592,25 @@ runs:
         TARGET: ${{ inputs.target-repository }}
         MOVES: ${{ steps.guard.outputs.moves }}
         PR: ${{ steps.cpr.outputs.pull-request-number }}
+        GATES_FAILED: ${{ steps.gates.outputs.failed }}
       run: |
         set -euo pipefail
+        # A failed gate is a PR a person has to look at, never one to merge by itself. Labelled
+        # the same durable way as a major bump, so the hold tooling and the PR list both show it.
+        if [[ -n "${GATES_FAILED}" ]]; then
+          for label in \
+            "bump-gates-failed:b60205:A gate failed in the bump job; auto-merge withheld" \
+            "needs-manual-review:d93f0b:Auto-merge withheld deliberately; a person has to decide"; do
+            gh label create "${label%%:*}" --repo "${TARGET}" \
+              --color "$(cut -d: -f2 <<<"${label}")" \
+              --description "$(cut -d: -f3- <<<"${label}")" >/dev/null 2>&1 || true
+          done
+          gh pr edit "${PR}" --repo "${TARGET}" \
+            --add-label bump-gates-failed --add-label needs-manual-review \
+            || echo "::warning::could not label #${PR} in ${TARGET}"
+          echo "::warning title=Bump gates failed::${TARGET} #${PR}: ${GATES_FAILED} failed; auto-merge withheld"
+          exit 0
+        fi
         # Quoted: `patch` and `major` are also real commands (SC2209).
         tier="patch"
         while read -r mod cur new; do
@@ -528,3 +665,16 @@ runs:
           echo "::warning title=Bump PR will not merge by itself::${msg}"
           echo "- ${msg}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
         fi
+
+    # Last, so the PR exists first: the job is red for the release or reconcile run that made it,
+    # and the PR is where the consumer's owners see why.
+    - name: Fail the job when a gate failed
+      if: steps.guard.outputs.skip != 'true' && steps.supersede.outputs.skip != 'true' && steps.gates.outputs.failed != ''
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target-repository }}
+        PR: ${{ steps.cpr.outputs.pull-request-number }}
+        GATES_FAILED: ${{ steps.gates.outputs.failed }}
+      run: |
+        echo "::error::${TARGET}: ${GATES_FAILED} failed against the new pins. ${PR:+PR #${PR} is open with auto-merge withheld (bump-gates-failed). }See the gate steps above."
+        exit 1
