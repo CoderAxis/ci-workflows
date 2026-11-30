@@ -349,6 +349,35 @@ jobs:
       - name: Detector, the Build and test and docker-tests steps, and their wiring
         run: python3 scripts/test_docker_test_packages.py
 
+  # ── image language level (scripts/go-image-language-level) ─────────────────────────────────
+  # Service images compile every package at a Go language level below the libraries' toolchain,
+  # so a library can pass its own CI and stop every consumer's image from building. service-ci
+  # builds each library at that level, and DS-0019 holds each Dockerfile to the same file. The
+  # step is executed out of service-ci.yaml against throwaway modules, so this needs no network.
+  image-language-level:
+    name: Image language level - library build, Dockerfile control and single definition
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Install guard dependencies
+        run: python3 -m pip install --upgrade PyYAML
+
+      - name: The executed step, DS-0019 and the one definition of the level
+        run: python3 scripts/test_image_language_level.py
+
   # ── org vocabulary (ORG-0001 broad, ORG-0002 identifiers) ──────────────────────────────────
   # Arrived without a job here, which is the omission this file's own header warns about: "new
   # central checkers should arrive with a self-test here". Added now, alongside ORG-0002.

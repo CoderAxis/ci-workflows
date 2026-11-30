@@ -423,3 +423,31 @@ controls:
       Remove the unlisted package, or get an ADR amendment adding it to the allow-list.
     detector: package_allowlist
     refs: [ADR-0073]
+
+  - id: DS-0019
+    title: Images compile at the one Go language level libraries are proven against
+    owner: platform-infrastructure
+    scope: caller-workflow
+    status: active
+    severity: major
+    applies_to_capabilities: []
+    policy: >-
+      Every `-lang=go<X>` compiler flag in the Dockerfile MUST resolve to the level in
+      scripts/go-image-language-level (mirrors `dockerfile_args.GO_LANG_VERSION` in
+      dockerfile-version-matrix.yaml). It may be written literally or through the
+      GO_LANG_VERSION ARG, but an ARG MUST carry a default. A Dockerfile with no `-lang`
+      flag passes.
+    rationale: >-
+      The flag applies to every package an image compiles, shared libraries included, and
+      trails the toolchain those libraries test with. product-core v0.43.0 used a Go 1.26
+      construct, passed its own CI and stopped a service image from building. service-ci now
+      builds every library at this level before it can release, reading the same file; that
+      proof only holds for images that compile at the level it was made at. Before this
+      control the value in a Dockerfile was not compared with anything.
+    remediation: >-
+      Use `ARG GO_LANG_VERSION` with the default from templates/Dockerfile.service and
+      `ENV GOFLAGS="-gcflags=all=-lang=go${GO_LANG_VERSION}"`. To change the level, change
+      scripts/go-image-language-level and the version matrix together, after every library
+      builds at the new level.
+    detector: go_language_level_pinned
+    refs: [ADR-0073]
