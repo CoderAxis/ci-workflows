@@ -536,6 +536,8 @@ UNGATED_JOBS = {
     "pin-only",           # the other classifier: five minutes, and gating it on
                           # this one would leave its output unset for every job
                           # that reads both
+    "tree-verified",      # the third classifier, for the same reason; it reads
+                          # no diff, only whether this tree already passed
 }
 
 

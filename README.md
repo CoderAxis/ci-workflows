@@ -315,7 +315,9 @@ allowed is therefore a merge that builds an image. It matters most for the relea
 [`bump-module-pin`](bump-module-pin/action.yaml) PR auto-merges the moment its required checks are
 met, so with none required it merged before its CI started, and a red result left `main` moved and
 no image built. [`scripts/test_ci_passed_gate.py`](scripts/test_ci_passed_gate.py) keeps the two
-needs lists together and runs the job's verdict script.
+needs lists together and runs the job's verdict script. On a pull request whose verdict passed, it
+also writes the `tree-verified` record (see [Fast paths](#fast-paths-docs-only-pin-only-tree-verified));
+that step continues on error, so it can never turn the check red.
 
 Renaming the job or the caller's job id changes the context every ruleset requires and makes those
 `main` branches unmergeable until the rulesets follow.
@@ -325,6 +327,59 @@ verdict `module-release.yaml` reads, and a cancelled one left its commit with no
 release. `main`'s runs queue in commit order instead, so an older image is never pinned after a newer
 one. [`scripts/test_concurrency_policy.py`](scripts/test_concurrency_policy.py) holds every workflow
 here to that.
+
+## Fast paths (`docs-only`, `pin-only`, `tree-verified`)
+
+`service-ci.yaml` always runs, because a workflow skipped by a path filter reports no status and a
+required check then waits forever. Instead three classifier jobs decide, once per run, that some
+gates cannot answer differently, and each gate carries an `if:` on the answer. A skipped gate
+reports `skipped`, which `ci-passed` and `artifact` accept. Each classifier fails safe: any doubt
+answers `false` and the whole pipeline runs.
+
+| Classifier | Answers `true` when | Skips | Self-test |
+| --- | --- | --- | --- |
+| `docs-only` | the diff is documentation and nothing else | everything that reads source, and `artifact` | [`test_docs_only_diff.py`](scripts/test_docs_only_diff.py) |
+| `pin-only` | the diff is `go.mod` `require` lines and `go.sum`, nothing else | the source scanners; build, tests, vulnerability and dependency review still run | [`test_pin_only_diff.py`](scripts/test_pin_only_diff.py) |
+| `tree-verified` | a push to the default branch carries exactly the tree a passing `pull_request` run of the same repository already checked out | every gate the other two may skip, except the keep-list below | [`test_tree_verified.py`](scripts/test_tree_verified.py) |
+
+**Why `tree-verified`.** A `pull_request` run checks out the merge ref, which is the tree `main`
+holds after the merge whenever `main` has not moved in between, and the push to `main` then ran the
+whole pipeline again on the same bytes. Over 24 hours on 2026-11-29/30, 480 of 542 push-to-main runs
+had the tree (`git rev-parse HEAD^{tree}`) of a pull_request run that had already passed, and spent
+4,371 job-minutes a day re-verifying it (Build and test 1,524, Vulnerabilities 1,100, CodeQL 420,
+API contract 184, the rest across the other gates) on a CI host at 100% CPU.
+
+**How a tree counts as verified.** On a pull_request run whose verdict passed, `ci-passed` uploads
+`verified-tree-<tree>` (kept 7 days) holding a GitHub Actions OIDC token minted in that job. On a
+push to the default branch, `tree-verified` ([`scripts/tree-verified.py`](scripts/tree-verified.py))
+finds that record for its own tree and accepts it only if the run that uploaded it was a
+same-repository `pull_request` run that completed with `success` (every job, advisory ones too), and
+the token verifies against GitHub's published key with `job_workflow_ref` =
+`coderaxis/ci-workflows/.github/workflows/service-ci.yaml@refs/tags/v1`, that run's `run_id`, and a
+`sha` whose tree is the pushed tree. A PR author controls the repository's `ci.yaml` and can upload an
+artifact of any name from a job added there, but such a job carries `ci.yaml`'s `job_workflow_ref`,
+so the name alone proves nothing and the token is what binds a record to the passing run's own tree.
+The token's audience is the classifier's own, so the stored token is not a credential anywhere.
+
+**The keep-list: what still runs on a verified tree.** CodeQL (code scanning's default-branch
+alerts come from `main`'s own analyses), `contract` (on `main` it publishes the spec and hands
+`artifact` the version to record), `artifact` (the image and the GitOps pin), and `resolve`, the
+three classifiers, `supported-language`, `lanes` and `ci-passed`, which decide rather than verify.
+`dependency-review` runs on pull requests only, where `tree-verified` is always `false`.
+
+**What it trades.** Not checking: the skipped gates passed on these exact bytes. What can differ
+between the pull request's run and the push is what lives outside the tree: an advisory published
+since (the six-hourly vulnerability reconcile still sees it), a catalog change, or a newer `@v1` of
+this repository. Those reach `main` with the repository's next unverified run instead of this one.
+The hosted lanes' caches (`go-build-cache`, the e2e layer cache) are written only by `main`'s own
+runs of those lanes, so they refresh less often.
+
+**No race detector on a pin-only pull request.** Build and test runs with `-race` (`go_race`)
+everywhere except a `pull_request` run that `pin-only` marks `true`, a cascade bump: on
+2026-11-29/30 Build and test on bump PRs cost 2,093 job-minutes a day, and the race run is 2.1x a
+plain one. What is given up is race coverage of the consumer's code against the new library
+version; the library's own CI ran under `-race`. A bump verified that way still counts for
+`tree-verified`, so when it merges unchanged its tree is not run under `-race` on `main` either.
 
 ## UUID version policy (UUIDv7 everywhere, v5 only where it is declared)
 
