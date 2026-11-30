@@ -308,6 +308,17 @@ jobs:
       - name: Dependency-pin classification and its wiring
         run: python3 scripts/test_pin_only_diff.py
 
+      # The third fast path: a push to main skips re-verification when a passing pull_request run
+      # of the same repository already checked out that exact tree. A wrong `true` builds an image
+      # from bytes nothing verified, so the classifier is run against a fake GitHub API and a real
+      # RSA key: a valid record is accepted, and no record, an API error, a fork, a run that was
+      # not a passing pull_request run, and a forged or misattributed token are each refused. The
+      # wiring half EVALUATES every job's `if:` (scripts/lib/gh_expr.py): each job the other two
+      # fast paths may skip, less the keep-list (CodeQL, contract, artifact, the classifiers,
+      # ci-passed), must skip on a verified tree, and nothing on the keep-list may.
+      - name: Tree-verified classification and its wiring
+        run: python3 scripts/test_tree_verified.py
+
       # `CI passed` is the check every calling repository requires on main, so its needs list is
       # load-bearing: a gate the image build waits on but this job does not would let a PR merge
       # green and then build no image. The verdict half runs the job's own script.

@@ -243,7 +243,9 @@ def test_go_race_is_on_by_default_and_reaches_the_coverage_run() -> None:
     expect(inp.get("type") == "boolean" and inp.get("default") is True,
            f"go_race must be a boolean input that defaults to true: {inp}")
     cov = step("build-test", "Tests with coverage")
-    expect(cov.get("env", {}).get("GO_RACE") == "${{ inputs.go_race }}",
+    # inputs.go_race, less the pin-only pull request carve-out, whose behaviour
+    # test_pin_only_diff.py evaluates case by case.
+    expect(str(cov.get("env", {}).get("GO_RACE", "")).startswith("${{ inputs.go_race &&"),
            "the coverage run must read inputs.go_race")
     named = step("build-test", "Race detector on the packages the repo names")
     expect("!inputs.go_race" in str(named.get("if", "")),

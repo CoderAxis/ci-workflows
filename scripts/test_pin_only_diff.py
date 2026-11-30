@@ -29,6 +29,8 @@ from pathlib import Path
 import yaml
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "scripts" / "lib"))
+import gh_expr  # noqa: E402
 CLASSIFIER = REPO / "scripts" / "pin-only-diff.py"
 WORKFLOW = REPO / ".github" / "workflows" / "service-ci.yaml"
 
@@ -246,6 +248,7 @@ PIN_KEPT = {
     "lanes",               # the caller is not running its own pipeline
     "docs-only",           # the other classifier
     "pin-only",            # this one
+    "tree-verified",       # the third classifier; gating it would leave its output unset
     "build-test",          # does it still compile and pass its tests
     "integration",         # a library change is a behaviour change
     "docker-tests",        # likewise, for the tests that start containers
@@ -347,6 +350,80 @@ def test_the_two_fast_paths_compose() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The race detector on a pin-only pull request
+# ---------------------------------------------------------------------------
+#
+# Build and test runs on a pin-only diff (PIN_KEPT), but on a pin-only PULL
+# REQUEST it runs without -race: a bump PR's Build and test cost 2,093 job-minutes
+# a day on 2026-11-29/30, and the race run is 2.1x a plain one. Every other run
+# keeps it - feature PRs, main, dispatches - and an unset classifier output keeps
+# it too. Evaluated, not grepped: the value is an `&&` chain whose operand order
+# decides what the env var receives.
+
+def _build_test_step(name: str) -> dict:
+    for s in _workflow()["jobs"]["build-test"].get("steps") or []:
+        if s.get("name") == name:
+            return s
+    raise AssertionError(f"build-test has no step named {name!r}")
+
+
+def _race_ctx(event: str, pin_only: str, go_race: bool) -> dict:
+    return {"github": {"event_name": event},
+            "inputs": {"go_race": go_race, "go_race_packages": "./internal/..."},
+            "needs": {"pin-only": {"result": "success", "outputs": {"pin_only": pin_only}}}}
+
+
+RACE_CASES = [
+    # event, pin_only, inputs.go_race, race on?, what
+    ("pull_request", "true", True, False, "a pin-only pull request (a cascade bump)"),
+    ("pull_request", "false", True, True, "a feature pull request"),
+    ("pull_request", "", True, True, "a pull request the classifier gave no answer for"),
+    ("push", "true", True, True, "main, even when the pushed diff is pins only"),
+    ("push", "false", True, True, "main"),
+    ("workflow_dispatch", "true", True, True, "a dispatch"),
+    ("pull_request", "false", False, False, "a repository that set go_race off"),
+    ("push", "false", False, False, "main of a repository that set go_race off"),
+]
+
+
+def test_a_pin_only_pull_request_runs_its_tests_without_race() -> None:
+    try:
+        cov = _build_test_step("Tests with coverage")
+    except AssertionError as exc:
+        expect(False, str(exc))
+        return
+    env = cov.get("env") or {}
+    for event, pin, go_race, want, what in RACE_CASES:
+        ctx = _race_ctx(event, pin, go_race)
+        got = gh_expr.as_string(gh_expr.evaluate(str(env.get("GO_RACE", "")), ctx))
+        expect(got == ("true" if want else "false"),
+               f"GO_RACE for {what}: {got!r}, want {'true' if want else 'false'}")
+        note = gh_expr.as_string(gh_expr.evaluate(str(env.get("RACE_OFF_FOR_PINS", "")), ctx))
+        expect(note == ("true" if (go_race and not want) else "false"),
+               f"RACE_OFF_FOR_PINS for {what} must say whether the carve-out turned -race off: {note!r}")
+    expect("pin-only" in _needs(_workflow()["jobs"]["build-test"]),
+           "build-test must list pin-only in needs, or the race carve-out reads an empty "
+           "pin_only and never applies")
+
+
+def test_the_per_package_race_pass_is_off_on_a_pin_only_pull_request() -> None:
+    """A repository that turned go_race off and names packages still gets its narrower
+    race pass everywhere except a pin-only pull request."""
+    try:
+        named = _build_test_step("Race detector on the packages the repo names")
+    except AssertionError as exc:
+        expect(False, str(exc))
+        return
+    for event, pin, want, what in [
+        ("pull_request", "true", False, "a pin-only pull request"),
+        ("pull_request", "false", True, "a feature pull request"),
+        ("push", "true", True, "main"),
+    ]:
+        got = gh_expr.truthy(gh_expr.evaluate(str(named.get("if", "")), _race_ctx(event, pin, False)))
+        expect(got == want, f"the per-package race pass on {what}: runs={got}, want {want}")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -375,9 +452,10 @@ def main() -> int:
         return 1
     print(f"pin-only fast path self-test: OK ({ran} test(s)) - a cascade bump PR "
           "is recognised; toolchain, replace, mixed-source, reverted-source, "
-          "documentation and testdata diffs all run everything; and the wiring in "
+          "documentation and testdata diffs all run everything; the wiring in "
           "service-ci.yaml is asserted job by job, including that the supply-chain "
-          "gates are never skipped.")
+          "gates are never skipped; and a pin-only pull request runs Build and test "
+          "without -race while every other run keeps it.")
     return 0
 
 

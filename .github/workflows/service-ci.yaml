@@ -328,6 +328,89 @@ jobs:
         shell: bash
         run: rm -rf .pin-only-tools
 
+  # The third fast path, for the push that merges a pull request whose verification already ran
+  # on the same bytes. A pull_request run checks out the merge ref, which is the tree main will
+  # hold after the merge whenever main has not moved in between - and then the push to main runs
+  # the whole pipeline again on that identical tree. Measured over 24 hours on 2026-11-29/30: 480
+  # of 542 push-to-main runs checked out exactly the tree of a pull_request run of the same
+  # repository that had already passed, and re-verified it for 4,371 job-minutes a day (Build and
+  # test 1,524, Vulnerabilities 1,100, CodeQL 420, API contract 184, the rest across the other
+  # gates), on a CI host at 100% CPU.
+  #
+  # HOW A TREE COUNTS AS VERIFIED. `ci-passed`, on a pull_request run whose verdict passed, uploads
+  # `verified-tree-<tree>` (7 days), holding a GitHub OIDC token minted in that job. This job, on
+  # a push to the default branch, looks that name up for its own tree and answers `true` only if
+  # the uploading run was a same-repository pull_request run that COMPLETED with `success` (every
+  # job, advisory ones included), and the token verifies against GitHub's published key with
+  # job_workflow_ref = this file at refs/tags/v1, that run's run_id, event_name pull_request, and a
+  # `sha` whose tree is this push's tree. The token is what a PR author cannot forge: they control
+  # the repository's ci.yaml and can upload an artifact of any name from a job they add there, but
+  # a job they define carries their file's job_workflow_ref, not this one, so a record can only
+  # vouch for the tree of the passing run it came from. scripts/tree-verified.py has the full case.
+  #
+  # WHAT STILL RUNS on a verified tree is everything that is not re-verification. CodeQL, because
+  # code scanning's default-branch alerts are computed from main's own analyses. `contract`,
+  # because on main it publishes the spec and hands `artifact` the version it will record.
+  # `artifact` itself, so the merge still produces an image and a GitOps pin. And resolve, the
+  # classifiers, supported-language, lanes and ci-passed, which decide rather than verify.
+  # dependency-review runs on pull requests only, where this job always answers false.
+  #
+  # IT RUNS ON EVERY EVENT, with its steps gated instead, like docs-only and pin-only: a job
+  # skipped by its own `if:` would skip every job that needs it. On a pull request it starts, skips
+  # the checkout and the classifier and answers nothing, which every gate reads as "run".
+  #
+  # FAIL SAFE, ALWAYS: no record, an API error, a missing permission, an unreachable issuer, a run
+  # still going after two minutes - all `false`, which runs everything as before. It is in
+  # `artifact`'s, `ci-passed`'s and `notify`'s needs for the reason docs-only is: a crash here
+  # skips every gate that needs it, and only a named failure stops that becoming a silent deploy.
+  #
+  # Permissions: `actions: read` to list artifacts and read the run, `contents: read` to read
+  # commits. Both are already granted by every caller (CodeQL needs the first; WFC-0004 checks).
+  tree-verified:
+    name: Tree already verified by its pull request
+    runs-on: inboxxhq-ci-light
+    timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host, like its siblings
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      verified: ${{ steps.classify.outputs.verified }}
+    steps:
+      - name: Check out the central classifier
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .tree-verified-tools
+          sparse-checkout: scripts
+
+      # Degrades to `false` rather than failing, on the same asymmetry as docs-only: this job's
+      # purpose is to SKIP things, so a classifier that cannot run must run the full pipeline.
+      - name: Look for a passing pull-request run of this exact tree
+        id: classify
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f .tree-verified-tools/scripts/tree-verified.py ]]; then
+            echo "::warning::the central tree-verified classifier is not present in this checkout"
+            echo "::warning::of ci-workflows; running every gate, as before."
+            echo "verified=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if ! python3 .tree-verified-tools/scripts/tree-verified.py; then
+            echo "::warning::the tree-verified classifier failed; running every gate, as before."
+            echo "verified=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Remove the central checkout
+        if: always()
+        shell: bash
+        run: rm -rf .tree-verified-tools
+
   # The language-specific jobs below are necessarily conditional, which means an unrecognised
   # language would skip build, test, coverage and CodeQL and still report the pipeline green.
   # Every repo in the fleet is Go today, so this guard costs nothing now and is the difference
@@ -360,8 +443,8 @@ jobs:
   # from the repository being checked; that is the whole point.
   standards:
     name: Repository standards
-    needs: [resolve, pin-only]
-    if: needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, pin-only, tree-verified]
+    if: needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     runs-on: inboxxhq-ci-light
     timeout-minutes: 45 # x3 for the self-hosted runners on the dev Docker host (was 15)
     steps:
@@ -451,9 +534,13 @@ jobs:
     name: Build and test (${{ needs.resolve.outputs.language }})
     # `docs-only` joins the needs of every job below that reads source, and the added clause is
     # always the same: run unless the whole diff was documentation. The reasoning, and why this is
-    # an `if:` rather than a `paths-ignore:`, is on the docs-only job above.
-    needs: [resolve, docs-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go'
+    # an `if:` rather than a `paths-ignore:`, is on the docs-only job above. `tree-verified` joins
+    # the same way: run unless this push's exact tree already passed in its pull request.
+    #
+    # `pin-only` is in the needs for a different reason, and not to skip this job, which a pin
+    # bump must still run in full: it decides the race detector. See "Tests with coverage".
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
       id-token: write
@@ -663,7 +750,11 @@ jobs:
           # caller's string would be shell, not an argument.
           GO_TAGS: ${{ inputs.go_build_tags }}
           DOCKER_PACKAGES: ${{ steps.docker.outputs.packages }}
-          GO_RACE: ${{ inputs.go_race }}
+          # inputs.go_race, except on a pull request whose diff is dependency pins only. Written
+          # so that an empty pin_only (anything but a positive answer) leaves the race detector on.
+          GO_RACE: ${{ inputs.go_race && !(github.event_name == 'pull_request' && needs.pin-only.outputs.pin_only == 'true') }}
+          # Only says why, in the log; GO_RACE above is what decides.
+          RACE_OFF_FOR_PINS: ${{ inputs.go_race && github.event_name == 'pull_request' && needs.pin-only.outputs.pin_only == 'true' }}
         run: |
           set -euo pipefail
           # THE RACE DETECTOR (inputs.go_race, on by default) runs on this coverage run itself,
@@ -671,8 +762,23 @@ jobs:
           # already -covermode=atomic, which is what -race requires, so the figures do not move.
           # GO_RACE is always set by this workflow; it is unset only when the step runs outside
           # GitHub (scripts/test_docker_test_packages.py), where it reads as off.
+          #
+          # EXCEPT ON A PIN-ONLY PULL REQUEST, where it is off. The release cascade's bump PRs
+          # (chore/bump-*) change go.mod and go.sum and nothing else; Build and test on them cost
+          # 2,093 job-minutes a day on 2026-11-29/30 (voice-ai-agent-service 1,237 of it), and the
+          # race run is 2.1x a plain one (go_race above). What that gives up is race coverage of
+          # this repository's code against the new library version; the library's own CI already
+          # ran its suite under -race, and every other run here keeps it: feature PRs, main, and
+          # dispatches. Accepted by the owner on 2026-11-30.
+          #
+          # tree-verified counts such a run as verified: when the bump merges with its tree
+          # unchanged, main skips this job and nothing on that tree runs under -race. That too was
+          # accepted; the next feature PR in the repository runs the whole suite under it again.
           race=()
           if [[ "${GO_RACE:-false}" == "true" ]]; then race=(-race); fi
+          if [[ "${RACE_OFF_FOR_PINS:-false}" == "true" ]]; then
+            echo "::notice title=Race detector off::this pull request changes dependency pins only, so its tests run without -race (go_race stays on for every other run)."
+          fi
 
           # WHY THE INTEGRATION TAG IS ALWAYS ON.
           #
@@ -816,8 +922,12 @@ jobs:
         run: |
           echo "::notice::go_race is on, so every tested package already ran under the race detector; go_race_packages is ignored and can be removed from the caller."
 
+      # Off on a pin-only pull request too, for the reason on "Tests with coverage": the narrower
+      # race pass of a repository that opted out of the whole one is still a race pass.
       - name: Race detector on the packages the repo names
-        if: inputs.go_race_packages != '' && !inputs.go_race
+        if: >-
+          inputs.go_race_packages != '' && !inputs.go_race
+          && !(github.event_name == 'pull_request' && needs.pin-only.outputs.pin_only == 'true')
         shell: bash
         env:
           KUBERNETES_SERVICE_HOST: ""
@@ -996,8 +1106,8 @@ jobs:
   # ever declaring it. A skipped job can never catch that.
   events:
     name: Event handling compliance
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     uses: coderaxis/ci-workflows/.github/workflows/event-handling-compliance.yaml@v1
     with:
       role: ${{ needs.resolve.outputs.role }}
@@ -1011,14 +1121,14 @@ jobs:
 
   seeding:
     name: Seeding contract
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     uses: coderaxis/ci-workflows/.github/workflows/seed-contract-check.yaml@v1
 
   schema:
     name: Schema compatibility
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
       # The called workflow mints a module-read token from its own OIDC identity, and a called
@@ -1034,8 +1144,8 @@ jobs:
 
   dockerfile:
     name: Dockerfile standard
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.deployable == 'true' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.deployable == 'true' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     uses: coderaxis/ci-workflows/.github/workflows/dockerfile-standard.yaml@v1
     with:
       capabilities: ${{ needs.resolve.outputs.capabilities }}
@@ -1048,8 +1158,8 @@ jobs:
     # Its README.md and docs/ presence checks look like documentation gates, but the `docs` job
     # below grades the whole required documentation tree against the central standard and still
     # runs, so a documentation commit that deletes README.md is caught there rather than here.
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
       # The architecture-check step mints a module-read token from this job's OIDC identity to
@@ -1410,8 +1520,8 @@ jobs:
     # set a commit carries, and a documentation commit carries the same set the previous run
     # already scanned. Periodic re-scanning is a scheduled fleet job, as the header of this file
     # says, and shifting that duty onto whoever next edits a README is not a control.
-    needs: [resolve, docs-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go'
+    needs: [resolve, docs-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
       id-token: write
@@ -1518,8 +1628,8 @@ jobs:
   # makes it cheap enough to run on every repository.
   uuid-policy:
     name: UUID version policy
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
     runs-on: inboxxhq-ci
@@ -1582,8 +1692,8 @@ jobs:
   # ── org vocabulary enforcement ──────────────────────────────────────────────────────────────
   org-vocabulary:
     name: Org vocabulary policy
-    needs: [resolve, pin-only]
-    if: needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, pin-only, tree-verified]
+    if: needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
     runs-on: inboxxhq-ci-light
@@ -1621,8 +1731,8 @@ jobs:
   # ── generated-code and query drift ──────────────────────────────────────────────────────────
   sqlc:
     name: SQLC drift and raw-SQL guard
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
       id-token: write
@@ -1704,8 +1814,8 @@ jobs:
   # service that had lost its OpenAPI spec passed the OpenAPI gate precisely because it had lost it.
   contracts:
     name: ADR and API contract validation
-    needs: [resolve, pin-only]
-    if: needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, pin-only, tree-verified]
+    if: needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     runs-on: inboxxhq-ci-light
     timeout-minutes: 30 # x3 for the self-hosted runners on the dev Docker host (was 10)
     permissions:
@@ -1854,9 +1964,10 @@ jobs:
   # rather than a silent skip.
   integration:
     name: Integration tests
-    needs: [resolve, docs-only]
+    needs: [resolve, docs-only, tree-verified]
     if: >-
       needs.docs-only.outputs.docs_only != 'true'
+      && needs.tree-verified.outputs.verified != 'true'
       && needs.resolve.outputs.repo_kind == 'deployable'
       && needs.resolve.outputs.language == 'go'
     runs-on: ubuntu-latest
@@ -2061,9 +2172,10 @@ jobs:
   # run that is already red on a unit test does not pay for a hosted runner on top.
   docker-tests:
     name: Docker-backed tests
-    needs: [resolve, docs-only, build-test]
+    needs: [resolve, docs-only, build-test, tree-verified]
     if: >-
       needs.docs-only.outputs.docs_only != 'true'
+      && needs.tree-verified.outputs.verified != 'true'
       && needs.resolve.outputs.language == 'go'
       && needs.resolve.outputs.repo_kind != 'deployable'
       && needs.build-test.outputs.docker_packages != ''
@@ -2218,8 +2330,8 @@ jobs:
   # the declared answer, it is reviewable, and CI already resolves identity from it.
   contract-classification:
     name: Contract classification
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.repo_kind == 'deployable' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.repo_kind == 'deployable' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
     runs-on: inboxxhq-ci-light
@@ -2278,8 +2390,8 @@ jobs:
   # RFC-0039 (the normative control definitions).
   gateway-baseline:
     name: Gateway security baseline
-    needs: [resolve, docs-only, pin-only]
-    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.repo_kind == 'deployable' && needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.repo_kind == 'deployable' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
     runs-on: inboxxhq-ci-light
@@ -2391,9 +2503,10 @@ jobs:
   # controls/module-floors.yaml rather than re-decided here.
   openapi-generator:
     name: OpenAPI generator
-    needs: [resolve, docs-only]
+    needs: [resolve, docs-only, tree-verified]
     if: >-
       needs.docs-only.outputs.docs_only != 'true'
+      && needs.tree-verified.outputs.verified != 'true'
       && needs.resolve.outputs.repo_kind == 'deployable'
       && needs.resolve.outputs.has_rest == 'true'
     permissions:
@@ -2688,9 +2801,10 @@ jobs:
   # on a workstation because the same code produced the checkout.
   e2e:
     name: End-to-end
-    needs: [resolve, docs-only]
+    needs: [resolve, docs-only, tree-verified]
     if: >-
       needs.docs-only.outputs.docs_only != 'true'
+      && needs.tree-verified.outputs.verified != 'true'
       && needs.resolve.outputs.repo_kind == 'deployable'
       && needs.resolve.outputs.language == 'go'
     runs-on: ubuntu-latest
@@ -3065,7 +3179,7 @@ jobs:
   # job: the standard lives in core-docs, the subject is the repository under test.
   source-invariants:
     name: Source invariants
-    needs: [resolve, docs-only, pin-only]
+    needs: [resolve, docs-only, pin-only, tree-verified]
     # Go deployables and cores carry the callback/signature checks; schema repos carry the
     # forwarding SQL checks (C6/C7). Other languages have no scanner yet and must not get a
     # green tick for checks nobody ran.
@@ -3076,6 +3190,7 @@ jobs:
     if: >-
       needs.docs-only.outputs.docs_only != 'true'
       && needs.pin-only.outputs.pin_only != 'true'
+      && needs.tree-verified.outputs.verified != 'true'
       && (needs.resolve.outputs.language == 'go'
           || needs.resolve.outputs.repo_kind == 'schema')
     permissions:
@@ -3128,8 +3243,8 @@ jobs:
   # check_service_docs.py, so the standard is read from the platform, not from the subject.
   docs:
     name: Service documentation
-    needs: [resolve, pin-only]
-    if: needs.pin-only.outputs.pin_only != 'true'
+    needs: [resolve, pin-only, tree-verified]
+    if: needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
     permissions:
       contents: read
       id-token: write
@@ -3286,9 +3401,14 @@ jobs:
     # deploy, and the explicit docs_only clause below stops the deploy on the ordinary path too,
     # because on a documentation-only push the gates are skipped rather than failed and this job
     # would otherwise sail through its own aggregation.
-    needs: [resolve, docs-only, supported-language, standards, build-test, codeql, events, seeding,
-            schema, dockerfile, structure, vulnerabilities, sqlc, docs, contracts, contract,
-            openapi-generator, lanes, integration, docker-tests, e2e]
+    #
+    # `tree-verified` joins for docs-only's mirror-image reason, and only that one. Its crash would
+    # skip every gate it feeds, so its `failure` must stop the deploy. Its `true` must NOT: the
+    # gates it skips already passed on this exact tree in the pull request, so the image is built
+    # from verified bytes, and there is deliberately no tree-verified clause below.
+    needs: [resolve, docs-only, tree-verified, supported-language, standards, build-test, codeql,
+            events, seeding, schema, dockerfile, structure, vulnerabilities, sqlc, docs, contracts,
+            contract, openapi-generator, lanes, integration, docker-tests, e2e]
     # workflow_dispatch counts alongside push, and deliberately so. A central pipeline change
     # ships by moving @v1, which raises no event in a service repo, and `gh run rerun` replays
     # the workflow definition the original run resolved rather than the current one. Without
@@ -3357,15 +3477,29 @@ jobs:
   #
   # !cancelled() rather than always(): a run superseded by a newer push is cancelled and should not
   # paint its stale commit red, while a job that failed, or was cancelled by its own timeout, must.
+  #
+  # IT ALSO WRITES tree-verified's RECORD, on a pull_request run, after its verdict passed, and the
+  # record is a step of this job rather than a job after it for one reason: a bump PR auto-merges
+  # the moment this check is green, so a record written later would race the push it is for. On a
+  # fork's pull request it writes nothing (no OIDC token is available there, and tree-verified
+  # refuses a fork's run anyway). Writing it can never turn this check red: both steps continue on
+  # error, and a missing record only means main verifies the tree in full, as before. The record is
+  # what the tree-verified job above reads; the trust argument is there and in
+  # scripts/tree-verified.py, whose AUDIENCE and RECORD_PREFIX these steps must match.
+  #
+  # `contents: read` reads the merge commit's tree; `id-token: write` mints the token. Every caller
+  # already grants both (resolve needs the same pair), so this asks no caller for anything new.
   ci-passed:
     name: CI passed
-    needs: [resolve, docs-only, pin-only, supported-language, standards, build-test, codeql, events,
-            seeding, schema, dockerfile, structure, vulnerabilities, sqlc, docs, contracts, contract,
-            openapi-generator, lanes, integration, docker-tests, e2e]
+    needs: [resolve, docs-only, pin-only, tree-verified, supported-language, standards, build-test,
+            codeql, events, seeding, schema, dockerfile, structure, vulnerabilities, sqlc, docs,
+            contracts, contract, openapi-generator, lanes, integration, docker-tests, e2e]
     if: ${{ !cancelled() }}
     runs-on: inboxxhq-ci-light
     timeout-minutes: 15 # x3 for the self-hosted runners on the dev Docker host (was 5)
-    permissions: {}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Every gate the image build waits on passed or was skipped by design
         env:
@@ -3383,6 +3517,59 @@ jobs:
               sys.exit(1)
           PY
 
+      # The tree is the merge commit's, which is what `git rev-parse HEAD^{tree}` prints after any
+      # job here checks this run out; read from the API so this job never fetches the code.
+      - name: Record that this tree passed (tree-verified)
+        id: record
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.id == github.event.repository.id
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIENCE: coderaxis-ci-workflows-tree-verified
+          RECORD_PREFIX: verified-tree-
+        run: |
+          set -euo pipefail
+          tree="$(curl -sSf --retry 3 --max-time 30 \
+                    -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+                    "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/commits/${GITHUB_SHA}" \
+                  | python3 -c 'import json, sys; print(json.load(sys.stdin)["tree"]["sha"])')"
+          if [[ ! "${tree}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::warning title=tree-verified::no tree for ${GITHUB_SHA}; main will verify this tree in full"
+            exit 0
+          fi
+          if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "::warning title=tree-verified::no OIDC token in this job; main will verify this tree in full"
+            exit 0
+          fi
+          dir="${RUNNER_TEMP}/verified-tree"
+          mkdir -p "${dir}"
+          # Its audience is this record's own, which no role trusts, so the stored token is a
+          # signed statement and not a credential; it also expires minutes from now.
+          curl -sSf --retry 3 --max-time 30 \
+               -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+               "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" \
+            | python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["value"])' \
+            > "${dir}/tree-verified.jwt"
+          echo "dir=${dir}" >> "${GITHUB_OUTPUT}"
+          echo "name=${RECORD_PREFIX}${tree}" >> "${GITHUB_OUTPUT}"
+          echo "tree ${tree} (merge commit ${GITHUB_SHA}) passed; recording it for main"
+
+      - name: Upload the verified-tree record
+        if: steps.record.outputs.name != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.record.outputs.name }}
+          path: ${{ steps.record.outputs.dir }}/tree-verified.jwt
+          if-no-files-found: error
+          # A re-run of this job in the same run uploads the same name again.
+          overwrite: true
+          # scripts/tree-verified.py refuses a token issued more than 7 days ago, to match.
+          retention-days: 7
+
   notify:
     name: Notify on failure
     # `e2e` was the one gate nothing watched. That mattered less while it could not block a
@@ -3395,11 +3582,11 @@ jobs:
     # the other would have left the newer gate watched and the older one silent.
     #
     # `docs-only` is here so that a classifier that crashes is reported rather than merely
-    # inferred from a pipeline in which nothing ran.
-    needs: [resolve, docs-only, supported-language, standards, build-test, codeql, events, seeding,
-            schema, dockerfile, structure, lanes, vulnerabilities, sqlc, docs, contracts,
-            dependency-review, integration, docker-tests, e2e, contract-classification, contract,
-            gateway-baseline, openapi-generator, artifact]
+    # inferred from a pipeline in which nothing ran. `tree-verified` is here for the same reason.
+    needs: [resolve, docs-only, tree-verified, supported-language, standards, build-test, codeql,
+            events, seeding, schema, dockerfile, structure, lanes, vulnerabilities, sqlc, docs,
+            contracts, dependency-review, integration, docker-tests, e2e, contract-classification,
+            contract, gateway-baseline, openapi-generator, artifact]
     # always() rather than failure(): several gates above are conditional, and a plain failure()
     # does not run once any needed job has been skipped - which is the normal shape here, so the
     # alert would have fired only on the subset of runs where every gate happened to be relevant.
