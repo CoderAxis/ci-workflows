@@ -710,29 +710,12 @@ jobs:
           GOWORK=off GOOS=linux GOARCH=amd64 go build ./...
           GOWORK=off GOOS=linux GOARCH=arm64 go build ./...
 
-      - name: Test
-        if: steps.ver.outputs.releasable == 'true'
-        env:
-          # A CI runner is a pod, so KUBERNETES_SERVICE_HOST is set and platform-shared-go's
-          # envutil.IsDeployed() says "deployed"; a test that boots a router then refuses to
-          # start without SERVICE_TOKEN_SECRET (v1.56+). A test process is not a deployment:
-          # blank the variable for the test command only, which is also what a workstation
-          # sees. The same line service-ci.yaml carries (95c5ea4); the first release verified
-          # on the pool (ledger-core v0.5.0, 2026-09-06) failed three route tests without it.
-          KUBERNETES_SERVICE_HOST: ""
-        # `go test` kills a test binary at 10 minutes unless told otherwise, and that default, not
-        # this job's timeout-minutes, was the limit that fired: ai-core v0.54.2 died with
-        # "panic: test timed out after 10m0s" while its tests were still progressing, because the
-        # largest package takes well over 600s under -race on this pool. This is the REAL limit,
-        # deliberately under the job's timeout-minutes (90) so that it is the one that fires and
-        # names the package; losing the race to the job cap leaves a killed step with no
-        # annotation. The 15 minutes of margin cover checkout, module download, the race-detector
-        # gate and the steps after this one. Keep the two numbers tied: raise this only together
-        # with timeout-minutes above. (x3 with the job limit, 2026-11-16: the self-hosted pool
-        # moved to the dev Docker host, ~2.7x slower per core; ai-core's rolepipeline/executor
-        # took 1019.5 s under -race on ARC.)
-        run: GOWORK=off go test -race -count=1 -timeout 75m ./...
-
+      # No `go test` here. ci-gate above refuses to release unless the repository's CI passed for
+      # this exact commit, and that CI (service-ci.yaml) already ran the whole suite under -race,
+      # plus vet, the swagger build, CodeQL, govulncheck and the coverage gate; this job's own
+      # comment calls an inline run a subset of it. Re-running `go test -race ./...` here cost
+      # ~30 min per release on the CI host (ai-core's median "Verify, tag, and publish" was 29 min,
+      # 2026-11-30 measurement) and delayed every tag by as much, on a host at 100% CPU.
       - name: Create tag
         if: steps.ver.outputs.releasable == 'true' && steps.ver.outputs.createtag == 'true'
         env:
