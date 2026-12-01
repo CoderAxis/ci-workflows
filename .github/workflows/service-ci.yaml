@@ -971,6 +971,30 @@ jobs:
           if [[ -d tests/contracts ]]; then GOWORK=off go test ./tests/contracts/... -count=1; \
           else echo "no tests/contracts directory"; fi
 
+      # REPORT ONLY. The persistence contract testing standard says an adapter's port contract
+      # suite must never silently run nothing; each adapter's own workflow checked that until those
+      # workflows became thin callers of this one, and nothing has since. A `-core-postgres` module
+      # whose tagged build holds no TestContract function and no test importing a contracttest
+      # suite gets a warning annotation and a summary line. Every other module gets one log line.
+      #
+      # It cannot fail a run, three times over: the script exits 0 whatever it finds, the call is
+      # `|| true`, and the step is continue-on-error. Most adapters have no suite yet, so a
+      # failure today would be for backlog rather than for a regression. A script missing from the
+      # central checkout is a log line too, not an error.
+      - name: Persistence contract tests are present (report only)
+        continue-on-error: true
+        shell: bash
+        env:
+          GO_TAGS: ${{ inputs.go_build_tags }}
+        run: |
+          report="${RUNNER_TEMP}/ci-workflows-central/scripts/contract-test-report.sh"
+          if [[ -f "${report}" ]]; then
+            bash "${report}" "${GO_TAGS}" || true
+          else
+            echo "contract-test-report.sh is not in the central checkout; nothing reported"
+          fi
+          exit 0
+
       - name: Upload coverage
         uses: actions/upload-artifact@v4
         with:

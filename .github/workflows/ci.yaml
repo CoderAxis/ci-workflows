@@ -389,6 +389,35 @@ jobs:
       - name: The executed step, DS-0019 and the one definition of the level
         run: python3 scripts/test_image_language_level.py
 
+  # ── persistence contract report (scripts/contract-test-report.sh) ──────────────────────────
+  # service-ci's Build and test runs this for every Go repository, to tell a persistence adapter
+  # that its test run holds no port contract test. It is a report: the property that matters most
+  # is that it cannot fail a run, so the self-test executes the step's own run block out of
+  # service-ci.yaml, with the script present, absent and broken, beside the counting cases.
+  contract-test-report:
+    name: Persistence contract report - the count and that it cannot fail a run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Install guard dependencies
+        run: python3 -m pip install --upgrade PyYAML
+
+      - name: The count per case, the wiring, and the step executed
+        run: python3 scripts/test_contract_test_report.py
+
   # ── org vocabulary (ORG-0001 broad, ORG-0002 identifiers) ──────────────────────────────────
   # Arrived without a job here, which is the omission this file's own header warns about: "new
   # central checkers should arrive with a self-test here". Added now, alongside ORG-0002.
