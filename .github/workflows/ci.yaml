@@ -360,6 +360,26 @@ jobs:
       - name: Detector, the Build and test and docker-tests steps, and their wiring
         run: python3 scripts/test_docker_test_packages.py
 
+  # ── event-handling compliance (scripts/event-compliance.sh) ────────────────────────────────
+  # Every caller's events job runs this script, and it had no test here: its verdict per role was
+  # pinned by nothing. The self-test runs it against one small tree per rule, and holds its
+  # messages to documents that exist (it once sent readers to a policy file that had been removed).
+  event-compliance:
+    name: Event-handling compliance - verdict per role and document references
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Each role's verdict, and no reference to a removed document
+        run: python3 scripts/test_event_compliance.py
+
   # ── image language level (scripts/go-image-language-level) ─────────────────────────────────
   # Service images compile every package at a Go language level below the libraries' toolchain,
   # so a library can pass its own CI and stop every consumer's image from building. service-ci
