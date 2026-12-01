@@ -330,6 +330,13 @@ jobs:
       - name: No workflow cancels a run on main
         run: python3 scripts/test_concurrency_policy.py
 
+      # Two runs of one service can finish out of order, and the dev pin used to take whichever
+      # finished last (org-bff, 2026-12-01: a rerun of an older run dropped a newer commit from
+      # dev). The guard against a real infra layout and a fake compare API, and its wiring into
+      # deploy-reusable.yaml's push retry loop.
+      - name: The dev pin never moves to an older commit, and its wiring
+        run: python3 scripts/test_dev_pin_order.py
+
   # ── container tests (scripts/docker-test-packages.sh) ───────────────────────────────────────
   # Build and test runs on pools without Docker and sends the packages whose tests start
   # containers to the hosted docker-tests job. Both directions of a mistake are expensive: a
