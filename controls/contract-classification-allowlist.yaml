@@ -27,10 +27,11 @@
 # but was absent from the v1.19.0 release every service pinned, so `scripts/swagger.sh` could not
 # resolve it and declaring interfaces.rest would have turned on a generator job that cannot run.
 # That block is CLEARED - the library ships in platform-shared-go v1.20.0 and all nine repos pin
-# it. Three of the nine - voice-ai-agent-service, call-routing-service and payment-service - still
-# carry specs describing far more routes than their sources annotate, so regenerating them will
-# shrink the document sharply and that shrink has to be reviewed as a contract change, not
-# absorbed as a drift fix.
+# it. Three of the nine - voice-ai-agent-service, call-routing-service and payment-service -
+# carried specs describing far more routes than their sources annotate, so regenerating them
+# would shrink the document sharply and that shrink had to be reviewed as a contract change, not
+# absorbed as a drift fix. voice-ai-agent-service and payment-service have since been reconciled
+# (see the declare-rest section below).
 #
 # The four delete-spec entries have no such dependency and can be done immediately.
 
@@ -84,6 +85,11 @@ allow:
   # mounted routes (17 operations, both directions, tests/contracts route coverage), the swag
   # generator was replaced by an `openapi-contract-check` make target, and core-docs declares
   # interfaces.rest for it. The invariant now holds for that repo without an exemption.
+  #
+  # payment-service and realtime-gateway left it on 2026-12-05. core-docs declares
+  # interfaces.rest for both (core-docs #114). Both pass the API-contract gate and publish to
+  # the registry: payment-service v2.1.0, after it dropped runtime docs, bound common.v1 and
+  # locked its operationIds (inboxxhq-payment-service #191, #192); realtime-gateway v1.1.0.
 
   - service: platform-identity-service
     disposition: declare-rest
@@ -93,19 +99,3 @@ allow:
       during remediation whether the internal half belongs in a published contract at all or
       should move to proto, per ADR-0093 rule 3.
 
-  - service: payment-service
-    disposition: declare-rest
-    reason: >-
-      Nine mounted API routes against a 12-operation spec, similarly under-annotated.
-      Payment webhooks are the part most likely to remain HTTP permanently, since the
-      provider chooses the transport.
-
-  - service: realtime-gateway
-    disposition: declare-rest
-    reason: >-
-      Two published paths, GET /ws/stats and POST /ws/ticket, and five mounted routes. The
-      ticket endpoint is how a browser obtains credentials before opening a WebSocket, so it
-      is a genuine browser-facing HTTP contract however small. Unlike the two BFFs this repo
-      has no scripts/swagger.sh and no route annotations, so declaring interfaces.rest needs
-      a generator decision first - either annotate and adopt the shared generator, or move it
-      to the openapicontract engine that owns its own gate.
