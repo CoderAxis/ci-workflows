@@ -180,6 +180,27 @@ jobs:
       - name: A vendored checker checkout must not be mistaken for the caller's image
         run: python3 scripts/check-base-image-registry.py --root scripts/testdata/base-image-registry/vendored
 
+  # ── event topic literals (scripts/event-compliance.sh, DK and Hybrid roles) ─────────────────
+  # The gate reads every Go literal starting "inboxxhq." as a Kafka topic, so the company's DNS
+  # name failed org-service on 2026-12-11. The script sets that one literal aside, matched whole.
+  # Both directions are pinned: the domain passes, and every topic in use today, plus the
+  # near-misses a looser rule would drop, still fails when undeclared.
+  event-topic-literals:
+    name: Event-handling compliance - topic literal precision and recall
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: The DNS name is not a topic, and every topic in use still fails undeclared
+        run: python3 scripts/test_event_topic_literals.py
+
   # ── base-image build contexts (frontend-image-ci.yaml's hosted-runner redirect) ─────────────
   # On a GitHub-hosted runner frontend-image-ci.yaml takes each public.ecr.aws/docker/library base
   # image from docker.io instead, through BuildKit named contexts that

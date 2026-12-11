@@ -163,6 +163,11 @@ jobs:
  # allowed_topics: "inboxxhq.chat.messages" # required for DK/Hybrid only
 ```
 
+For `DK`/`Hybrid` the topic check is lexical: every non-test Go string literal that starts
+`inboxxhq.` counts as a topic and must be in `allowed_topics` (`inboxxhq.events` is always
+allowed). The one literal set aside is the company's DNS name, `inboxxhq.com`, matched whole;
+`inboxxhq.com.events` or `inboxxhq.org.events` are still topics.
+
 Every Go backend deployable repo (`services/**`, `gateways/**`) also carries a thin
 dockerfile-standard caller (the only per-repo input is its `capabilities`, from
 [`dockerfile-capability-matrix.yaml`](https://github.com/coderaxis/microservices/blob/main/docs/core-docs/standards/infrastructure/dockerfile-capability-matrix.yaml)
