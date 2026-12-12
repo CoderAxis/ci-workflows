@@ -350,6 +350,7 @@ jobs:
           fi
 
       - name: Assemble the fleet
+        id: fleet
         shell: bash
         env:
           PLANNED: ${{ steps.plan.outputs.planned }}
@@ -609,7 +610,16 @@ jobs:
       # (the PRDs and journeys the chain starts from), the Go contracts checkout (gRPC method
       # names) and this repository's controls (the ids an ADR's enforced_by may cite). The
       # fleet token already covers both accounts, so plain clones work.
+      #
+      # This step and the build below run whenever the fleet was assembled, even after an earlier
+      # gate failed: they judge nothing, and the requirement-chain artifact produced at the end of
+      # the job needs both. Gating them on every gate above meant that one red gate anywhere - an
+      # undeclared gRPC edge merged in a BFF, say - left core-docs with no copy of the artifact to
+      # refresh from until somebody fixed that unrelated gate. The gates themselves keep the
+      # default: each still runs only when every gate before it passed.
       - name: Assemble what the requirement chain reads beyond the fleet
+        id: chain-trees
+        if: ${{ !cancelled() && steps.fleet.outcome == 'success' }}
         shell: bash
         env:
           BRAND_OWNER: ${{ inputs.brand_owner }}
@@ -634,7 +644,9 @@ jobs:
             [ -d "$d/.git" ] || { echo "::error::$d is absent, so the requirement chain cannot be read"; exit 1; }
           done
 
-      - name: Every link of the requirement chain resolves (ihq audit)
+      - name: Build ihq from the assembled CLI
+        id: ihq
+        if: ${{ !cancelled() && steps.chain-trees.outcome == 'success' }}
         shell: bash
         env:
           CLI_PATH: ${{ inputs.cli_path }}
@@ -647,6 +659,11 @@ jobs:
             exit 1
           }
           (cd "${CLI_PATH}" && go build -o "${RUNNER_TEMP}/ihq" ./cmd/ihq)
+
+      - name: Every link of the requirement chain resolves (ihq audit)
+        shell: bash
+        run: |
+          set -euo pipefail
           "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --fail-on error --min-severity warning --no-color --links none
 
       # The committed projection the docs site, the capability hubs and the weekly digest read.
@@ -705,17 +722,14 @@ jobs:
       # to carry its own effect, or a refresh of drift merged elsewhere. It is the one copy made
       # from every repository at its main, which a workspace on a laptop rarely is. Written into
       # this run's throwaway checkout, after the check above has read the committed one, and
-      # produced even when an earlier gate failed, since that is when somebody needs it.
+      # produced even when an earlier gate failed, since that is when somebody needs it: the
+      # trees and the build it reads run whenever the fleet was assembled.
       - name: Produce the requirement-chain artifact this fleet yields
         id: chain-artifact
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ihq.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -x "${RUNNER_TEMP}/ihq" ]; then
-            echo "ihq was never built in this run, so there is no artifact to produce"
-            exit 0
-          fi
           "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --report --no-color --links none
           echo "produced=true" >> "${GITHUB_OUTPUT}"
           echo "::notice::requirement-chain artifact from this fleet: gh run download ${GITHUB_RUN_ID}" \
