@@ -649,13 +649,87 @@ jobs:
           (cd "${CLI_PATH}" && go build -o "${RUNNER_TEMP}/ihq" ./cmd/ihq)
           "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --fail-on error --min-severity warning --no-color --links none
 
-      # The committed projection the docs site renders must be the one this fleet produces.
-      # A stale artifact is a page telling readers something the workspace no longer says.
-      - name: The committed requirement-chain artifact matches the fleet
+      # The committed projection the docs site, the capability hubs and the weekly digest read.
+      #
+      # WHY NOT "MATCHES THE FLEET". This step used to compare the committed artifact byte for byte
+      # with this run. The artifact projects every repository assembled above into one file in
+      # core-docs, so a merge in ANY of them made it stale, and every open core-docs change then
+      # failed for findings it had never touched: on 2026-12-12 #109, #110, #112, #124 and #126
+      # were all red on chat-service and media-processing event declarations, the platform-bff
+      # operation count and an order-service suite claim. Regenerating was no remedy either: it
+      # needed a workspace with all of those repositories at their main, which no laptop holds,
+      # and the next merge anywhere undid it. A gate a change cannot pass by being right is not
+      # a gate on the change.
+      #
+      # So a change is judged on its own effect. The fleet is read once and core-docs twice, as
+      # the change has it and at the commit it is measured from, so the two artifacts differ by
+      # the change and by nothing merged elsewhere; the change must commit what it alters, and is
+      # never failed for what it does not (ihq audit --report-base, audit.JudgeOwnEffect). Drift
+      # merged elsewhere is reported here and refreshed from the artifact the next step uploads.
+      #
+      # The base: a pull request's checkout is the merge commit GitHub made, whose first parent is
+      # the base it merged onto. Read from the commit object, because the clone is shallow and a
+      # shallow clone resolves HEAD^1 to nothing. A push is measured from the commit the branch
+      # pointed at before it, which covers every commit in the push. A scheduled or dispatched run
+      # judges no change, so its base is the commit itself and it only reports the drift.
+      - name: The committed requirement-chain artifact carries this change's own effect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            pull_request | pull_request_target)
+              base="$(git -C "${DOCS_PATH}" cat-file -p HEAD | sed -n 's/^parent //p' | head -n 1)" ;;
+            push)
+              base="${PUSH_BEFORE}" ;;
+            *)
+              base="" ;;
+          esac
+          # A new branch pushes from the all-zero commit, and a merge commit with no parent line
+          # cannot happen on a pull request; both leave no change to measure.
+          if [ -z "${base}" ] || [ -z "${base//0/}" ]; then
+            base="$(git -C "${DOCS_PATH}" rev-parse HEAD)"
+          fi
+          base_dir="${RUNNER_TEMP}/core-docs-base"
+          # Outside the workspace on purpose: ihq discovers repositories by walking it, and a
+          # second core-docs there would be read as part of the fleet.
+          git -C "${DOCS_PATH}" fetch --quiet --no-tags --depth 1 origin "${base}"
+          git -C "${DOCS_PATH}" worktree add --quiet --detach "${base_dir}" "${base}"
+          echo "measuring this change from ${DOCS_PATH} at ${base}"
+          "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --check-report --report-base "${base_dir}" \
+            --no-color --links none
+
+      # What this fleet produces, for whoever regenerates the committed artifact: a change that has
+      # to carry its own effect, or a refresh of drift merged elsewhere. It is the one copy made
+      # from every repository at its main, which a workspace on a laptop rarely is. Written into
+      # this run's throwaway checkout, after the check above has read the committed one, and
+      # produced even when an earlier gate failed, since that is when somebody needs it.
+      - name: Produce the requirement-chain artifact this fleet yields
+        id: chain-artifact
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
-          "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --check-report --no-color --links none
+          if [ ! -x "${RUNNER_TEMP}/ihq" ]; then
+            echo "ihq was never built in this run, so there is no artifact to produce"
+            exit 0
+          fi
+          "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --report --no-color --links none
+          echo "produced=true" >> "${GITHUB_OUTPUT}"
+          echo "::notice::requirement-chain artifact from this fleet: gh run download ${GITHUB_RUN_ID}" \
+               "-R ${GITHUB_REPOSITORY} -n requirement-chain -D generated/requirement-chain"
+
+      - name: Upload the requirement-chain artifact this fleet yields
+        if: ${{ !cancelled() && steps.chain-artifact.outputs.produced == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: requirement-chain
+          path: ${{ inputs.docs_path }}/generated/requirement-chain/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
 
   # ── API contracts ─────────────────────────────────────────────────────────────────────────
   # Closes the hole G3 left: it globbed contracts/ for a *.json and passed if one existed, so a
