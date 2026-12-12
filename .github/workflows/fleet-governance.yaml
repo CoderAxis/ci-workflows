@@ -170,8 +170,8 @@ jobs:
   # inbound route). A declared journey entry point that no service implements - one of them is
   # allowlisted as public in two surface files and given its own rate-limit bucket, which is the
   # platform configured in detail to rate-limit a 404. And a journey stage naming an endpoint no
-  # contract publishes: org-bff registers four /org/products/menu-assets routes, the app posts to
-  # one of them, WF-PRODUCT-CREATION declares it, and org-bff's docs/openapi.json describes none.
+  # contract publishes: org-bff registers four /org/products/catalogue-assets routes, the app posts
+  # to one of them, WF-PRODUCT-CREATION declares it, and org-bff's docs/openapi.json describes none.
   #
   # One job rather than four, because the expensive part is the assembly and all four read the
   # same trees. They are separate STEPS, so the log names which gate failed.
