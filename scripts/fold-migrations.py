@@ -27,9 +27,13 @@ COMMANDS
 
 `check` is what makes a fold safe to merge, and it trusts nothing the fold says:
 
-  1. the fold names exactly the migrations the base branch has, by checksum;
+  1. the fold names exactly the migrations the base branch has, by checksum, and the
+     latest release has them all: no environment has run a migration that was never
+     released, so each would refuse the fold;
   2. a database built from the fold and one built from the chain have the same pg_dump,
-     object for object, grants included;
+     object for object, grants included, whether the database was empty or set up the way
+     a deployment is, with default privileges that hand the application every right on
+     every new object before a migration takes some back;
   3. they hold the same rows, ids and timestamps the database makes up aside;
   4. the database built from the chain, migrated by this build, is not touched;
   5. the fold's down leaves nothing behind, and up again gives the same schema.
@@ -77,6 +81,10 @@ def run(cmd: list[str], *, cwd: Path | None = None, env: dict | None = None, std
 # The scratch server
 # ---------------------------------------------------------------------------
 
+# Stands for a role no migration names. What it lacks was taken from everyone.
+ANY_ROLE = "fold_any_role"
+
+
 class Server:
     def __init__(self, url: str):
         self.url = url
@@ -99,7 +107,16 @@ class Server:
     def drop(self, db: str) -> None:
         self.query("postgres", f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)')
 
+    def create_deployed(self, db: str, roles: set[str]) -> None:
+        """A database as a platform's role bootstrap leaves it before the first migration:
+        whatever is created from then on, these roles hold every right on."""
+        self.create(db)
+        for role in sorted(roles | {ANY_ROLE}):
+            for kind in ("TABLES", "SEQUENCES", "FUNCTIONS", "SCHEMAS"):
+                self.query(db, f'ALTER DEFAULT PRIVILEGES GRANT ALL ON {kind} TO "{role}"')
+
     def ensure_roles(self, roles: set[str]) -> None:
+        roles = roles | {ANY_ROLE}
         have = {r[0] for r in self.query("postgres", "SELECT rolname FROM pg_roles")}
         for role in sorted(roles - have):
             self.query("postgres", f'CREATE ROLE "{role}" NOLOGIN')
@@ -275,7 +292,7 @@ def strip_dump_noise(block: str) -> str:
 @dataclass
 class Catalog:
     """What the dump does not say outright."""
-    order: dict[str, int]                    # schema.table -> creation order
+    order: dict[str, int]                    # schema.table or schema.index -> creation order
     columns: dict[str, dict[str, str]]       # schema.table -> column -> type
     shadowed: set[str]                       # names that pg_catalog has too
     early: set[str]                          # functions the tables' own definitions call
@@ -289,7 +306,7 @@ def catalog(server: Server, db: str) -> Catalog:
     q = lambda sql: server.query(db, "SET search_path = ''; " + sql)  # noqa: E731
     order = {r[0]: int(r[1]) for r in q("""
         SELECT n.nspname || '.' || c.relname, c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE c.relkind IN ('r','p','v','m','S') AND n.nspname !~ '^(pg_|information_schema)'""")}
+         WHERE c.relkind IN ('r','p','v','m','S','i','I') AND n.nspname !~ '^(pg_|information_schema)'""")}
     columns: dict[str, dict[str, str]] = {}
     for table, col, typ in q("""
         SELECT n.nspname || '.' || c.relname, a.attname, format_type(a.atttypid, NULL)
@@ -467,7 +484,7 @@ def qualified(name: str, schema: str, cat: Catalog) -> str:
     return name if schema == "public" and name not in cat.shadowed else f"{schema}.{name}"
 
 
-def render(objs: list[Obj], cat: Catalog, seeds: list[str], header: str) -> tuple[str, str]:
+def render(objs: list[Obj], cat: Catalog, taken: Withheld, seeds: list[str], header: str) -> tuple[str, str]:
     """The base file and its teardown."""
     by_kind: dict[str, list[Obj]] = {}
     for o in objs:
@@ -536,7 +553,9 @@ def render(objs: list[Obj], cat: Catalog, seeds: list[str], header: str) -> tupl
             r"\b(?:{0})(?:\.\w+)?%(?:ROW)?TYPE\b|^\s*\w+\s+(?:{0})(?:\[\])?\s*(?:;|:=)"
         needs_tables = sig in cat.late or sig not in cat.early and \
             re.search(use.format("|".join(re.escape(t.split(".")[1]) for t in tables)), o.sql, re.M | re.I) is not None
-        text = [tidy(o.sql, cat)] + [tidy(c.sql, cat) for c in comments.pop("FUNCTION " + o.name.split("(")[0], [])]
+        # OR REPLACE: a database may have the platform's uuidv7() before its first migration.
+        create = re.sub(r"^CREATE (FUNCTION|PROCEDURE) ", r"CREATE OR REPLACE \1 ", tidy(o.sql, cat))
+        text = [create] + [tidy(c.sql, cat) for c in comments.pop("FUNCTION " + o.name.split("(")[0], [])]
         (then if needs_tables else first).append((o, text))
     late_names = {o.name.split("(")[0] for o, _ in then}
 
@@ -563,6 +582,7 @@ def render(objs: list[Obj], cat: Catalog, seeds: list[str], header: str) -> tupl
             to_itself.append((o.table, add))
         else:
             tables[o.table].inline.append(text)
+    # In the order they were made: between two that cost the same the planner takes the first.
     for o in sorted(take("INDEX"), key=lambda o: cat.order.get(f"{o.schema}.{o.name}", 0)):
         table = re.search(r" ON (?:ONLY )?(\S+) USING", o.sql).group(1)
         parts = statements(o.sql)
@@ -602,8 +622,8 @@ def render(objs: list[Obj], cat: Catalog, seeds: list[str], header: str) -> tupl
     rest = [s for _, text in then for s in text] + late + [tidy(c.sql, cat) for cs in comments.values() for c in cs]
     if rest:
         up += [section("What needs the tables to exist")] + [goose(s) for s in rest]
-    if acl:
-        up += [section("Access")] + access(acl, cat)
+    if acl or taken:
+        up += [section("Access")] + access(acl, taken, cat)
     if seeds:
         up += [section("Rows every database starts with")] + [goose(s) for s in seeds]
     return finish(up), teardown(objs, list(tables), first + then, cat)
@@ -776,15 +796,87 @@ def own_index_sql(part: str, cat: Catalog, target: str, name_as: str | None, nam
 # Grants, teardown, rows
 # ---------------------------------------------------------------------------
 
-def access(acl: list[Obj], cat: Catalog) -> list[str]:
+Withheld = dict[str, dict[tuple[str, str], list[str]]]
+
+
+def withheld(server: Server, db: str, roles: set[str]) -> Withheld:
+    """Role -> (kind, object) -> the rights the migrations took back from it. Read in a
+    database where each role was given every right on every new object: in an empty one
+    nobody holds anything yet, so a REVOKE leaves no trace there."""
+    values = ", ".join(f"('{r}')" for r in sorted(roles | {ANY_ROLE}))
+    out: Withheld = {}
+    for role, kind, name, rights, every in server.query(db, f"""
+        SET search_path = '';
+        WITH o AS (
+            SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind, n.nspname || '.' || c.relname AS name,
+                   c.oid, c.relowner AS owner, c.relacl AS acl, CASE c.relkind WHEN 'S' THEN 's' ELSE 'r' END AS t
+              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r','p','v','m','S') AND NOT c.relispartition AND n.nspname !~ '^(pg_|information_schema)'
+               AND c.relname NOT IN {BOOKKEEPING} AND c.relname NOT LIKE ALL (ARRAY{[b + "_%" for b in BOOKKEEPING]})
+            UNION ALL
+            SELECT 'FUNCTION', n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')', p.oid, p.proowner, p.proacl, 'f'
+              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname !~ '^(pg_|information_schema)'
+               AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
+            UNION ALL
+            SELECT 'SCHEMA', nspname, oid, nspowner, nspacl, 'n' FROM pg_namespace
+             WHERE nspname !~ '^(pg_|information_schema|public$)')
+        SELECT role, kind, name, string_agg(d.privilege_type, ', ' ORDER BY d.n),
+               count(*) = (SELECT count(*) FROM aclexplode(acldefault(o.t::"char", o.owner)) e WHERE e.grantee = o.owner)
+          FROM o CROSS JOIN (VALUES {values}) r(role)
+         CROSS JOIN LATERAL aclexplode(acldefault(o.t::"char", o.owner)) WITH ORDINALITY d(grantor, grantee, privilege_type, is_grantable, n)
+         WHERE d.grantee = o.owner AND NOT EXISTS (
+               SELECT 1 FROM aclexplode(o.acl) a JOIN pg_roles g ON g.oid = a.grantee
+                WHERE g.rolname = r.role AND a.privilege_type = d.privilege_type)
+         GROUP BY o.oid, role, kind, name, o.t, o.owner ORDER BY o.oid, role"""):
+        out.setdefault(role, {})[(kind, name)] = ["ALL"] if every == "t" else rights.split(", ")
+    return out
+
+
+def from_everyone(taken: dict[tuple[str, str], list[str]], cat: Catalog) -> list[str]:
+    """Rights no role but the owner keeps, whatever a bootstrap gave it."""
+    by_rights: dict[tuple[str, ...], list[str]] = {}
+    for (kind, name), rights in taken.items():
+        if kind != "TABLE" or rights == ["ALL"]:
+            raise FoldError(f"do not know how to take {rights} on {kind} {name} from every role")
+        by_rights.setdefault(tuple(rights), []).append(tidy(name, cat))
+    out = []
+    for rights, tables in by_rights.items():
+        names = ", ".join(f"'{t}'" for t in tables)
+        out.append(goose(f"""DO $$
+DECLARE
+    t regclass;
+    role text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY[{names}]::regclass[] LOOP
+        FOR role IN
+            SELECT DISTINCT CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END
+              FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
+             WHERE c.oid = t AND a.grantee <> c.relowner AND a.privilege_type IN ({", ".join(f"'{x}'" for x in rights)})
+        LOOP
+            EXECUTE format('REVOKE {", ".join(rights)} ON %s FROM %s', t, role);
+        END LOOP;
+    END LOOP;
+END;
+$$"""))
+    return out
+
+
+def access(acl: list[Obj], taken: Withheld, cat: Catalog) -> list[str]:
     """Grants go to roles the platform makes and a developer's database does not have."""
     plain, by_role = [], {}
     for o in acl:
         for s in statements(o.sql):
-            s = tidy(s, cat)
+            s = tidy(re.sub(r"^((?:GRANT|REVOKE) [A-Z,]+)(?= ON )", lambda m: m.group(1).replace(",", ", "), s), cat)
             role = re.search(r" (?:TO|FROM) (\w+)$", s).group(1)
             (plain if role == "PUBLIC" else by_role.setdefault(role, [])).append(s + ";")
-    out = [goose(s) for s in plain]
+    everyone = taken.get(ANY_ROLE, {})
+    for role, objects in taken.items():
+        for (kind, name), rights in objects.items():
+            rights = [x for x in rights if x not in everyone.get((kind, name), [])]
+            if role != ANY_ROLE and rights:
+                by_role.setdefault(role, []).append(f"REVOKE {', '.join(rights)} ON {kind} {tidy(name, cat)} FROM {role};")
+    out = [goose(s) for s in plain] + from_everyone(everyone, cat)
     for role, grants in by_role.items():
         out.append(goose("DO $$\nBEGIN\n    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '" + role + "') THEN\n"
                          + "\n".join("        " + g for g in grants) + "\n    END IF;\nEND;\n$$"))
@@ -1028,13 +1120,20 @@ def now(server: Server) -> str:
 
 def prove(server: Server, old: Repo, new: Repo) -> list[str]:
     """What is wrong with folding old's migrations into new's, as far as a database shows."""
+    roles = granted_roles(old.migrations())
+    server.ensure_roles(roles)
+    return prove_in(server, old, new, server.create) or \
+        [f"in a database set up as a deployment is: {p}"
+         for p in prove_in(server, old, new, lambda db: server.create_deployed(db, roles), down=False)]
+
+
+def prove_in(server: Server, old: Repo, new: Repo, create, down: bool = True) -> list[str]:
     chain, fold = "fold_chain", "fold_base"
-    server.ensure_roles(granted_roles(old.migrations()))
     since = now(server)
     problems = []
     try:
         for repo, db in ((old, chain), (new, fold)):
-            server.create(db)
+            create(db)
             repo.migrate(server, db)
         want, got = picture(server, chain, since), picture(server, fold, since)
         problems += differences(want, got, ("the chain", "the fold"))
@@ -1046,6 +1145,8 @@ def prove(server: Server, old: Repo, new: Repo) -> list[str]:
         problems += [f"migrating a database that ran the chain changed it: {d}"
                      for d in differences(want, picture(server, chain, since), ("before", "after"))]
 
+        if not down:
+            return problems
         new.migrate(server, fold, "down")
         left = [k for k in picture(server, fold, since) if not k.startswith(("EXTENSION ", "COMMENT - EXTENSION", "ACL - SCHEMA public"))]
         problems += [f"left behind by the fold's down: {k}" for k in left]
@@ -1085,9 +1186,13 @@ def write(args: argparse.Namespace) -> int:
     last = UP.match(list(chain)[-1]).group(1)
     base = f"{last}_baseline"
 
-    server.ensure_roles(granted_roles(chain))
+    roles = granted_roles(chain)
+    server.ensure_roles(roles)
     since, db = now(server), "fold_source"
     try:
+        server.create_deployed(db, roles)
+        repo.migrate(server, db)
+        taken = withheld(server, db, roles)
         server.create(db)
         repo.migrate(server, db)
         objs, cat, data = dump(server, db), catalog(server, db), read_rows(server, db, since)
@@ -1098,7 +1203,7 @@ def write(args: argparse.Namespace) -> int:
                "-- database that ran them from one that has run nothing, so this file is never edited:",
                f"-- the next change is migration {int(last) + 1:06d}. Why each change was made is in the git history of",
                "-- the files named above. Written by ci-workflows scripts/fold-migrations.py."])
-        up, down = render(objs, cat, seed_sql(data, cat), header)
+        up, down = render(objs, cat, taken, seed_sql(data, cat), header)
     finally:
         if not args.keep:
             server.drop(db)
@@ -1108,6 +1213,18 @@ def write(args: argparse.Namespace) -> int:
     (repo.root / MIGRATIONS / f"{base}.down.sql").write_text(down)
     print(f"{MIGRATIONS}/{base}.up.sql replaces {len(chain)} migrations ({len(up.splitlines())} lines)")
     return 0
+
+
+def unreleased(root: Path, base: str, names: list[str]) -> list[str]:
+    """What is wrong with folding these: those the latest release before base does not have."""
+    git = lambda *a: run(["git", *a], cwd=root).split()  # noqa: E731
+    tags = git("tag", "--list", "v[0-9]*", "--merged", base, "--sort=-v:refname")
+    if not tags:
+        print("no release tag on the base branch: whether an environment ran these migrations is not known")
+        return []
+    have = {Path(p).name for p in git("ls-tree", "--name-only", tags[0], f"{MIGRATIONS}/")}
+    return [f"{n}: not in the latest release ({tags[0]}), so no environment has run it and each would refuse this fold: "
+            "release it, migrate every environment, then fold" for n in names if n not in have]
 
 
 def check(args: argparse.Namespace) -> int:
@@ -1132,7 +1249,7 @@ def check(args: argparse.Namespace) -> int:
                         for n in folded if have.get(n) != folded[n]]
             problems += [f"{n}: on the base branch and not named by the fold" for n in have if n not in folded]
             if not problems:
-                problems = prove(server, old, repo)
+                problems = unreleased(repo.root, base, list(folded)) + prove(server, old, repo)
         finally:
             git("worktree", "remove", "--force", str(tree))
     if problems:

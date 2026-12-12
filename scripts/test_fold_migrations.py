@@ -82,6 +82,26 @@ class Tidy(unittest.TestCase):
         self.assertEqual(fold.default_without_cast(line, "public.outbox_content_type"), line)
 
 
+class Access(unittest.TestCase):
+    """A REVOKE leaves no trace in an empty database, so what the chain took back is read from
+    one where every role was given everything."""
+
+    def test_what_the_chain_took_back_is_written(self):
+        grants = [fold.Obj("ACL", "TABLE t", "public", "GRANT SELECT,INSERT ON TABLE public.t TO svc_rw;")]
+        everyone = {("TABLE", "public.t"): ["UPDATE", "DELETE"]}
+        taken = {fold.ANY_ROLE: everyone, "svc_rw": {**everyone, ("TABLE", "public.log"): ["DELETE"]}}
+        generic, named = fold.access(grants, taken, catalog())
+        self.assertIn("ARRAY['t']::regclass[]", generic)
+        self.assertIn("REVOKE UPDATE, DELETE ON %s FROM %s", generic)
+        self.assertIn("GRANT SELECT, INSERT ON TABLE t TO svc_rw;", named)
+        self.assertIn("REVOKE DELETE ON TABLE log FROM svc_rw;", named)
+        self.assertNotIn(" ON TABLE t FROM", named, "taken from everyone already")
+
+    def test_a_right_taken_from_everyone_on_what_is_not_a_table_is_refused(self):
+        with self.assertRaises(fold.FoldError):
+            fold.access([], {fold.ANY_ROLE: {("FUNCTION", "public.f()"): ["ALL"]}}, catalog())
+
+
 class Goose(unittest.TestCase):
     """goose splits a file by line and knows nothing of literals."""
 
@@ -171,6 +191,19 @@ class Gates(unittest.TestCase):
                                   "--mode", "diff", "--repo-root", ".")
         self.assertEqual(code, 1, out)
         self.assertIn("000003_forward", out)
+
+    def test_a_migration_no_release_has_may_not_be_folded(self):
+        root = self.branch(CHAIN)
+        self.assertEqual(fold.unreleased(root, "main", list(CHAIN)), [], "no release to judge by")
+        git(root, "tag", "v1.2.0", "main")
+        self.assertEqual(fold.unreleased(root, "main", list(CHAIN)), [])
+        git(root, "checkout", "-q", "main")
+        (root / "schema/migrations/000003_late.up.sql").write_text("-- +goose Up\n")
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "docs: a migration nobody released")
+        problems = fold.unreleased(root, "main", [*CHAIN, "000003_late.up.sql"])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("000003_late.up.sql: not in the latest release (v1.2.0)", problems[0])
 
 
 if __name__ == "__main__":
