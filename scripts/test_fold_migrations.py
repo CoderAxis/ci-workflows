@@ -130,6 +130,41 @@ def git(root: Path, *args: str) -> None:
                    check=True, capture_output=True)
 
 
+class CreationOrder(unittest.TestCase):
+    """PostgreSQL goes by the order keys and indexes were made in, so the fold keeps it."""
+
+    def table(self) -> "fold.Table":
+        return fold.Table("public.t", None)
+
+    def made(self, *things):
+        t = self.table()
+        fold.in_creation_order(t, [(i, key, [] if key else [f"INDEX {i}"]) for i, key in enumerate(things)],
+                               lambda text: f"ALTER {text}")
+        return t.inline, t.after
+
+    PK, A, B = "CONSTRAINT pk PRIMARY KEY (id)", "CONSTRAINT a UNIQUE (a)", "CONSTRAINT b UNIQUE (b)"
+
+    def test_keys_made_with_the_table_stand_in_it(self):
+        self.assertEqual(self.made(self.PK, self.B, self.A, None), ([self.PK, self.B, self.A], ["INDEX 3"]))
+
+    def test_a_key_made_after_an_index_follows_it(self):
+        self.assertEqual(self.made(self.PK, None, self.A), ([self.PK], ["INDEX 1", f"ALTER {self.A}"]))
+
+    def test_a_primary_key_made_after_another_key_follows_it(self):
+        # In the table it would be made first, wherever it is listed.
+        self.assertEqual(self.made(self.A, self.PK, self.B), ([self.A], [f"ALTER {self.PK}", f"ALTER {self.B}"]))
+
+    def test_foreign_keys_keep_their_order(self):
+        # child's key on late waits for it, so the younger one on early waits too.
+        tables = {n: fold.Table(n, None) for n in ("public.early", "public.child", "public.late")}
+        keys = [fold.Obj("FK CONSTRAINT", f"child {name}", "public",
+                         f"ALTER TABLE ONLY public.child\n    ADD CONSTRAINT {name} FOREIGN KEY (x) REFERENCES public.{parent}(id);")
+                for name, parent in (("first", "early"), ("second", "late"), ("third", "early"))]
+        cat = catalog(order={"public.child.first": 1, "public.child.second": 2, "public.child.third": 3})
+        placed = fold.place_foreign_keys(keys, tables, {n: i for i, n in enumerate(tables)}, cat)
+        self.assertEqual([stage for _, stage, _ in placed], [fold.INLINE, fold.LAST, fold.LAST])
+
+
 CHAIN = {"000001_init.up.sql": "-- +goose Up\nCREATE TABLE t (id uuid PRIMARY KEY, kind text);\n",
          "000002_more.up.sql": "-- +goose Up\nALTER TABLE t ADD CONSTRAINT c CHECK (id IS NOT NULL) NOT VALID;\n"}
 

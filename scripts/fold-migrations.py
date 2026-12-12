@@ -33,7 +33,9 @@ COMMANDS
   2. a database built from the fold and one built from the chain have the same pg_dump,
      object for object, grants included, whether the database was empty or set up the way
      a deployment is, with default privileges that hand the application every right on
-     every new object before a migration takes some back;
+     every new object before a migration takes some back. Indexes and foreign keys are also
+     made in the same order, which a dump does not show: PostgreSQL checks them in it, so it
+     decides which error a row that breaks two of them gets;
   3. they hold the same rows, ids and timestamps the database makes up aside;
   4. the database built from the chain, migrated by this build, is not touched;
   5. the fold's down leaves nothing behind, and up again gives the same schema.
@@ -292,7 +294,7 @@ def strip_dump_noise(block: str) -> str:
 @dataclass
 class Catalog:
     """What the dump does not say outright."""
-    order: dict[str, int]                    # schema.table or schema.index -> creation order
+    order: dict[str, int]                    # schema.table, schema.index, schema.table.foreign_key -> creation order
     columns: dict[str, dict[str, str]]       # schema.table -> column -> type
     shadowed: set[str]                       # names that pg_catalog has too
     early: set[str]                          # functions the tables' own definitions call
@@ -306,7 +308,11 @@ def catalog(server: Server, db: str) -> Catalog:
     q = lambda sql: server.query(db, "SET search_path = ''; " + sql)  # noqa: E731
     order = {r[0]: int(r[1]) for r in q("""
         SELECT n.nspname || '.' || c.relname, c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE c.relkind IN ('r','p','v','m','S','i','I') AND n.nspname !~ '^(pg_|information_schema)'""")}
+         WHERE c.relkind IN ('r','p','v','m','S','i','I') AND n.nspname !~ '^(pg_|information_schema)'
+        UNION ALL
+        SELECT n.nspname || '.' || c.relname || '.' || k.conname, k.oid
+          FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE k.contype = 'f' AND n.nspname !~ '^(pg_|information_schema)'""")}
     columns: dict[str, dict[str, str]] = {}
     for table, col, typ in q("""
         SELECT n.nspname || '.' || c.relname, a.attname, format_type(a.atttypid, NULL)
@@ -566,31 +572,32 @@ def render(objs: list[Obj], cat: Catalog, taken: Withheld, seeds: list[str], hea
         else:
             tables[table].after.append(sql)
 
+    alter = lambda table, text: f"ALTER TABLE {tidy(table + ' ', cat).strip()} ADD {text};"  # noqa: E731
+    made: dict[str, list[tuple[int, str | None, list[str]]]] = {}   # table -> its keys and indexes
     for o in take("CONSTRAINT", "CHECK CONSTRAINT"):
         add, *more = statements(o.sql)
         text = re.match(r"ALTER TABLE (?:ONLY )?\S+\s+ADD (CONSTRAINT .*?)(?: NOT VALID)?$", add, re.S).group(1)
-        tables[o.table].inline.append(tidy(text, cat, o.table))
-        tables[o.table].after += [tidy(s + ";", cat, o.table) for s in more]
-    to_itself = []                      # a table's key on itself that rests on an index, not a constraint
-    for o in sorted(take("FK CONSTRAINT"), key=lambda o: place[o.table]):
-        x = re.match(r"ALTER TABLE (?:ONLY )?\S+\s+ADD (CONSTRAINT .* REFERENCES (\S+)\(.*);$", o.sql, re.S)
-        text = tidy(x.group(1).replace(" NOT VALID", ""), cat, o.table)
-        add = f"ALTER TABLE {tidy(o.table + ' ', cat).strip()} ADD {text};"
-        if place[x.group(2)] > place[o.table]:
-            foreign.append(add)
-        elif x.group(2) == o.table and not any(has_key(k, text) for k in tables[o.table].inline):
-            to_itself.append((o.table, add))
-        else:
+        name, kind = re.match(r'CONSTRAINT "?([^\s"]+)"? (\w+)', text).groups()
+        text, after = tidy(text, cat, o.table), [tidy(s + ";", cat, o.table) for s in more]
+        if kind == "CHECK":
             tables[o.table].inline.append(text)
-    # In the order they were made: between two that cost the same the planner takes the first.
-    for o in sorted(take("INDEX"), key=lambda o: cat.order.get(f"{o.schema}.{o.name}", 0)):
+            tables[o.table].after += after
+        else:
+            made.setdefault(o.table, []).append((cat.order[f"{o.schema}.{name}"], text, after))
+    for o in take("INDEX"):
         table = re.search(r" ON (?:ONLY )?(\S+) USING", o.sql).group(1)
         parts = statements(o.sql)
-        tables[table].after.append(tidy(re.sub(r" USING btree ", " ", parts[0]) + ";", cat, table))
-        tables[table].after += [tidy(s + ";", cat, table) for s in parts[1:]]
-        tables[table].after += [tidy(c.sql, cat) for c in comments.pop("INDEX " + o.name, [])]
-    for table, add in to_itself:
-        tables[table].after.append(add)
+        made.setdefault(table, []).append((cat.order[f"{o.schema}.{o.name}"], None, [
+            tidy(re.sub(r" USING btree ", " ", parts[0]) + ";", cat, table),
+            *(tidy(s + ";", cat, table) for s in parts[1:]),
+            *(tidy(c.sql, cat) for c in comments.pop("INDEX " + o.name, []))]))
+    for table, things in made.items():
+        in_creation_order(tables[table], things, lambda text: alter(table, text))
+    for o, stage, text in place_foreign_keys(take("FK CONSTRAINT"), tables, place, cat):
+        if stage == INLINE:
+            tables[o.table].inline.append(text)
+        else:
+            (tables[o.table].after if stage == AFTER_TABLE else foreign).append(alter(o.table, text))
     for o in take("TRIGGER", "STATISTICS", "ROW SECURITY", "POLICY"):
         attach(o, o.table if o.kind != "STATISTICS" else re.search(r" FROM (\S+);", o.sql).group(1))
     for o in take("VIEW", "MATERIALIZED VIEW", "RULE"):
@@ -618,7 +625,7 @@ def render(objs: list[Obj], cat: Catalog, taken: Withheld, seeds: list[str], hea
         up += [goose(tidy(c.sql, cat)) for c in notes if c not in of_table]
         up += partition_sql(t.name, cat)
     if foreign:
-        up += [section("Foreign keys between tables that come in the other order")] + [goose(s) for s in foreign]
+        up += [section("Foreign keys that wait for another table")] + [goose(s) for s in foreign]
     rest = [s for _, text in then for s in text] + late + [tidy(c.sql, cat) for cs in comments.values() for c in cs]
     if rest:
         up += [section("What needs the tables to exist")] + [goose(s) for s in rest]
@@ -627,6 +634,49 @@ def render(objs: list[Obj], cat: Catalog, taken: Withheld, seeds: list[str], hea
     if seeds:
         up += [section("Rows every database starts with")] + [goose(s) for s in seeds]
     return finish(up), teardown(objs, list(tables), first + then, cat)
+
+
+def in_creation_order(t: Table, things: list[tuple[int, str | None, list[str]]], alter) -> None:
+    """A table's keys and indexes, made in the order the chain made them. PostgreSQL checks a
+    row against them in that order, so it decides which of two broken ones is reported, and
+    the planner takes the first of two that cost the same. CREATE TABLE makes the primary key
+    first, then the other keys as they are listed, so a key can stand in it only while that
+    is the order."""
+    inside = True
+    for i, (_, key, sql) in enumerate(sorted(things, key=lambda x: x[0])):
+        inside = inside and key is not None and (i == 0 or " PRIMARY KEY " not in key)
+        if key is None:
+            t.after += sql
+        else:
+            (t.inline if inside else t.after).append(key if inside else alter(key))
+            t.after += sql
+
+
+INLINE, AFTER_TABLE, LAST = 0, 1, 2
+
+
+def place_foreign_keys(keys: list[Obj], tables: dict[str, Table], place: dict[str, int], cat: Catalog):
+    """(key, where it is written, its text), in the order the chain made them. A key goes into
+    its table unless the table it points at comes later. The keys of one table are checked in
+    the order they were made, and so are the ones that act when a row of the same table goes,
+    so a key is never written before one of those that is older."""
+    reached: dict[str, tuple[float, int]] = {}
+    for o in sorted(keys, key=lambda o: cat.order[f"{o.table}.{fk_name(o)}"]):
+        x = re.match(r"ALTER TABLE (?:ONLY )?\S+\s+ADD (CONSTRAINT .* REFERENCES (\S+)\(.*);$", o.sql, re.S)
+        text, parent = tidy(x.group(1).replace(" NOT VALID", ""), cat, o.table), x.group(2)
+        stage = LAST if place[parent] > place[o.table] else \
+            AFTER_TABLE if parent == o.table and not any(has_key(k, text) for k in tables[o.table].inline) else INLINE
+        shares = ["of " + o.table] + (["on " + parent] if re.search(r" ON (DELETE|UPDATE) ", o.sql) else [])
+        after = max(reached.get(s, (-1, INLINE)) for s in shares)
+        while stage < LAST and (place[o.table], stage) < after:
+            stage += 1
+        for s in shares:
+            reached[s] = (place[o.table], stage) if stage < LAST else (float("inf"), LAST)
+        yield o, stage, text
+
+
+def fk_name(o: Obj) -> str:
+    return re.search(r'\bADD CONSTRAINT "?([^\s"]+)"? ', o.sql).group(1)
 
 
 def callees_first(functions: list[Obj]) -> list[Obj]:
@@ -682,7 +732,7 @@ def create_table(t: Table, cat: Catalog, column: dict[tuple[str, str], str]) -> 
         out.append(l)
     cols = [l for l in out if not l.startswith("CONSTRAINT ")]
     checks = [l for l in out if l.startswith("CONSTRAINT ")]
-    rank = lambda c: 0 if " PRIMARY KEY " in c else 1 if " UNIQUE " in c else 2  # noqa: E731
+    rank = lambda c: 0 if " PRIMARY KEY " in c else 1 if re.match(r"CONSTRAINT \S+ (UNIQUE|EXCLUDE) ", c) else 2  # noqa: E731
     keys = sorted(t.inline, key=rank)
     text = ",\n".join("    " + l for l in cols + keys + checks)
     return f"{head}\n{text}\n)" + (f" {options}" if options else "") + ";", [tidy(s, cat, t.name) + ";" for s in parts[1:]]
@@ -1069,10 +1119,28 @@ def picture(server: Server, db: str, since: str) -> dict[str, str]:
             out[" ".join(o.key)] = re.search(r"ADD (CONSTRAINT .*?)(?: NOT VALID)?;$", o.sql, re.S).group(1)
         else:
             out[" ".join(o.key)] = re.sub(r" NOT VALID;$", ";", o.sql)
-    out |= partition_picture(server, db)
+    out |= partition_picture(server, db) | creation_order(server, db)
     for table, rows in comparable(read_rows(server, db, since)).items():
         out[f"ROWS {table}"] = "\n".join(rows)
     return out
+
+
+def creation_order(server: Server, db: str) -> dict[str, str]:
+    """The order things were made in, where PostgreSQL goes by it and a dump does not show it."""
+    return {f"CREATION ORDER {what}": names for what, names in server.query(db, f"""
+        SET search_path = '';
+        SELECT 'indexes of ' || i.indrelid::regclass, string_agg(x.relname, E'\\n' ORDER BY x.oid)
+          FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid
+          JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE NOT t.relispartition AND t.relname NOT IN {BOOKKEEPING} AND n.nspname !~ '^(pg_|information_schema)'
+         GROUP BY i.indrelid
+        UNION ALL
+        SELECT 'foreign keys of ' || conrelid::regclass, string_agg(conname, E'\\n' ORDER BY oid)
+          FROM pg_constraint WHERE contype = 'f' AND conparentid = 0 GROUP BY conrelid
+        UNION ALL
+        SELECT 'foreign keys that act on ' || confrelid::regclass, string_agg(conrelid::regclass || '.' || conname, E'\\n' ORDER BY oid)
+          FROM pg_constraint WHERE contype = 'f' AND conparentid = 0 AND (confdeltype <> 'a' OR confupdtype <> 'a')
+         GROUP BY confrelid""")}
 
 
 def partition_picture(server: Server, db: str) -> dict[str, str]:
