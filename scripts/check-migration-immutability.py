@@ -39,7 +39,13 @@ schema. `.down.sql` files are excluded because dbmigrate does not checksum them
 
 LAWFUL REWRITES
 
-Two changes rewrite a released migration legitimately:
+A fold (scripts/fold-migrations.py) replaces the chain with one base file that names each
+migration it replaces and the SHA-256 of its bytes. A migration deleted that way is lawful
+when the name and the checksum are those of the base branch: the databases that ran it are
+left alone, and the fold check in schema-compat.sh proves the two schemas are the same. A
+migration the fold does not name, or names with other bytes, is still a violation.
+
+Two changes rewrite a released migration legitimately by hand:
 
   * a squash, collapsing a chain into a fresh baseline, when no database has applied
     the chain;
@@ -59,7 +65,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -93,10 +101,26 @@ def exceptions() -> set[str]:
     return out
 
 
+def folded() -> dict[str, str]:
+    """The migrations the PR head's base file says it replaces, with their checksums."""
+    out: dict[str, str] = {}
+    for path in Path(MIGRATIONS_DIR).glob("*.up.sql"):
+        out.update(re.findall(r"^-- dbmigrate:folded (\S+) sha256:([0-9a-f]{64})$",
+                              path.read_text(encoding="utf-8"), re.M))
+    return out
+
+
+def sha256_at(rev: str, name: str) -> str:
+    """Of the exact bytes: git() strips, which would hash something no database applied."""
+    blob = subprocess.run(["git", "cat-file", "blob", f"{rev}:{name}"], capture_output=True, check=True)
+    return hashlib.sha256(blob.stdout).hexdigest()
+
+
 def violations(base: str) -> list[dict]:
     """Migrations present on the base branch whose bytes differ at HEAD."""
     merge_base = git("merge-base", base, "HEAD")
     allowed = exceptions()
+    replaced = folded()
     found: list[dict] = []
 
     # Only files the base already had can be immutable; anything else is a new
@@ -112,6 +136,8 @@ def violations(base: str) -> list[dict]:
                 continue
             kind = "modified"
         else:
+            if replaced.get(Path(name).name) == sha256_at(merge_base, name):
+                continue
             kind = "deleted"
         if Path(name).name in allowed:
             continue
@@ -165,7 +191,9 @@ def main() -> int:
         f"    {MIGRATIONS_DIR}/00000N_<what_it_changes>.down.sql\n\n"
         "and add it to sqlc.yaml's schema list, or sqlc keeps generating against a\n"
         "schema the database no longer has.\n\n"
-        "Two rewrites are lawful: squashing a chain no database has applied, and\n"
+        "To replace the whole chain with one base file, run ci-workflows\n"
+        "scripts/fold-migrations.py write; it names every migration it replaces.\n\n"
+        "Two other rewrites are lawful: squashing a chain no database has applied, and\n"
         "restoring a file to the bytes the databases did apply (the repair for an edit\n"
         f"like this one). For either, list the filenames in {EXCEPTIONS_FILE}\n"
         "in this same PR.\n"

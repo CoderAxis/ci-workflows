@@ -447,6 +447,13 @@ jobs:
       - name: Fixtures pin both detection and the false-positive rate
         run: python3 scripts/test_schema_lint.py
 
+      # A fold (one NNNNNN_baseline file that names the migrations it replaces) passes three
+      # gates that refuse every other edit of history: immutability, this lint and the
+      # migration layout. The test pins what each still refuses. Whether a fold builds the
+      # same database is proven against Postgres in the repository that has the fold.
+      - name: The fold of a migration chain, and nothing like it, passes the gates
+        run: python3 scripts/test_fold_migrations.py
+
       # A checker that stops matching must not read as a pass. The violating fixture is
       # known dirty, so a zero exit here means a detector broke, and the specific
       # control ids prove it is still the RIGHT detector rather than something else

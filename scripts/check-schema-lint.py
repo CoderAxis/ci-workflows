@@ -1256,12 +1256,20 @@ def git_ok(root: Path, *args: str) -> bool:
     ).returncode == 0
 
 
+FOLD_LINE = re.compile(r"^-- dbmigrate:folded \S+ sha256:[0-9a-f]{64}$", re.M)
+
+
 def added_migrations(root: Path, base_ref: str, candidates: list[Path]) -> list[Path]:
     """The subset of `candidates` this branch ADDS relative to the merge base.
 
     Added, not modified: a modified migration is already refused by
     check-migration-immutability.py, and reporting it here too would give one defect
     two gates and two error messages.
+
+    Not a fold either: a base file that replaces the chain (scripts/fold-migrations.py)
+    says again what the base branch already says, and what is already applied is not this
+    gate's to judge. That it says nothing else is proved by the fold check in
+    schema-compat.sh, object by object.
     """
     if not git_ok(root, "rev-parse", "--verify", base_ref):
         cannot_run(
@@ -1270,7 +1278,7 @@ def added_migrations(root: Path, base_ref: str, candidates: list[Path]) -> list[
     merge_base = git(root, "merge-base", base_ref, "HEAD")
     listing = git(root, "diff", "--name-only", "--diff-filter=A", merge_base, "HEAD")
     added = {(root / n).resolve() for n in listing.split("\n") if n.strip()}
-    return [p for p in candidates if p.resolve() in added]
+    return [p for p in candidates if p.resolve() in added and not FOLD_LINE.search(p.read_text(encoding="utf-8"))]
 
 
 # ---------------------------------------------------------------------------

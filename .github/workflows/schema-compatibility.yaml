@@ -29,6 +29,8 @@ name: Reusable Schema Compatibility
 #      embedded schema.Migrate baseline -> static SQL lint). This fixes the
 #      long-standing "goose gap" where pure-goose repos silently fell through to a
 #      static lint and never actually migrated.
+#      A change that folds the chain into one base file (scripts/fold-migrations.py) is
+#      first proved to leave the same database as the chain on the base branch.
 #   4. Discover every *_outbox table the migrated schema owns and run the shared
 #      canonical-outbox verifier (RFC-0032 / ADR-0069) against each, failing closed
 #      on ANY semantic drift (columns/types/defaults/domain/PK/unique/checks/
@@ -241,6 +243,7 @@ jobs:
           OUTBOX_TABLE: ${{ inputs.table }}
           OUTBOX_VERIFY_VERSION: ${{ inputs.outbox_verify_version }}
           MIGRATE_CMD: ${{ inputs.migrate_cmd }}
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
           DB_USERNAME: postgres
           DB_USER: postgres
           POSTGRES_USER: postgres
