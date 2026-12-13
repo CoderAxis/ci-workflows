@@ -184,7 +184,7 @@ class Gates(unittest.TestCase):
         git(root, "checkout", "-qb", "fold")
         for name in CHAIN:
             (d / name).unlink()
-        lines = [f"-- dbmigrate:folded {n} sha256:{hashlib.sha256(s.encode()).hexdigest()}" for n, s in named.items()]
+        lines = [f"-- dbmigrate:folded sha256:{hashlib.sha256(s.encode()).hexdigest()} {n}" for n, s in named.items()]
         # A column the lint would refuse in a new migration: no CHECK, no comment.
         (d / "000002_baseline.up.sql").write_text(
             "\n".join(["-- +goose Up", *lines, "CREATE TABLE t (id uuid PRIMARY KEY, kind text);", ""]))

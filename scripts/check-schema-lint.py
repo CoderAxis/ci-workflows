@@ -1256,7 +1256,7 @@ def git_ok(root: Path, *args: str) -> bool:
     ).returncode == 0
 
 
-FOLD_LINE = re.compile(r"^-- dbmigrate:folded \S+ sha256:[0-9a-f]{64}$", re.M)
+FOLD_LINE = re.compile(r"^-- dbmigrate:folded sha256:[0-9a-f]{64} \S+$", re.M)
 
 
 def added_migrations(root: Path, base_ref: str, candidates: list[Path]) -> list[Path]:

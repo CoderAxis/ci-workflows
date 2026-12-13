@@ -105,8 +105,8 @@ def folded() -> dict[str, str]:
     """The migrations the PR head's base file says it replaces, with their checksums."""
     out: dict[str, str] = {}
     for path in Path(MIGRATIONS_DIR).glob("*.up.sql"):
-        out.update(re.findall(r"^-- dbmigrate:folded (\S+) sha256:([0-9a-f]{64})$",
-                              path.read_text(encoding="utf-8"), re.M))
+        out.update((name, checksum) for checksum, name in
+                   re.findall(r"^-- dbmigrate:folded sha256:([0-9a-f]{64}) (\S+)$", path.read_text(encoding="utf-8"), re.M))
     return out
 
 

@@ -13,7 +13,7 @@ migration it replaces, so the next migration has the same number in a database t
 the chain and in one that ran the fold. Its leading comment names every migration it
 replaces and the SHA-256 of the bytes the databases applied:
 
-    -- dbmigrate:folded 000001_init.up.sql sha256:<64 hex>
+    -- dbmigrate:folded sha256:<64 hex> 000001_init.up.sql
 
 platform-shared-go's dbmigrate reads those lines. A database that ran the whole chain is
 left as it is, an empty one runs the fold, and one the chain stopped part-way is refused.
@@ -63,7 +63,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 MIGRATIONS = Path("schema/migrations")
 UP = re.compile(r"^(\d{6})_[a-z0-9_]+\.up\.sql$")
-FOLDED = re.compile(r"^-- dbmigrate:folded (\S+) sha256:([0-9a-f]{64})$", re.M)
+FOLDED = re.compile(r"^-- dbmigrate:folded sha256:([0-9a-f]{64}) (\S+)$", re.M)
 BOOKKEEPING = ("goose_db_version", "schema_migration_provenance")
 
 
@@ -1232,7 +1232,7 @@ def folded_by(migrations: dict[str, bytes]) -> tuple[str, dict[str, str]] | None
     """The fold among these migrations and what it says it replaces."""
     for name, body in migrations.items():
         if found := FOLDED.findall(body.decode()):
-            return name, dict(found)
+            return name, {folded: checksum for checksum, folded in found}
     return None
 
 
@@ -1265,7 +1265,7 @@ def write(args: argparse.Namespace) -> int:
         repo.migrate(server, db)
         objs, cat, data = dump(server, db), catalog(server, db), read_rows(server, db, since)
         header = "\n".join(
-            ["-- +goose Up"] + [f"-- dbmigrate:folded {n} sha256:{sha256(b)}" for n, b in chain.items()]
+            ["-- +goose Up"] + [f"-- dbmigrate:folded sha256:{sha256(b)} {n}" for n, b in chain.items()]
             + ["--", f"-- The whole schema as of migration {last}, in one file. It replaces the migrations named",
                "-- above and leaves a database exactly as they did. dbmigrate reads those lines to tell a",
                "-- database that ran them from one that has run nothing, so this file is never edited:",
