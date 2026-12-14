@@ -12,9 +12,11 @@ name: Reusable Event Handling Compliance
 #         # allowed_topics: "inboxxhq.chat.messages"   # required for DK/Hybrid
 #
 # What it does (single source of truth — change here, roll the @v1 tag, never
-# edit ~40 service repos). Policy SSOT:
-# services/ENTERPRISE_NOTIFICATION_PATTERN.md §7 (per-family ownership matrix)
-# and §8 (anti-patterns) — this workflow is the EXECUTABLE form of that policy:
+# edit ~40 service repos). Policy SSOT, in coderaxis/core-docs:
+# standards/events/event-standards.md ("Publication Rules"),
+# standards/messaging/messaging-standards.md ("Transactional Outbox") and the
+# `messaging.role` vocabulary of catalog/schema/service.schema.json — this
+# workflow is the EXECUTABLE form of that policy:
 #   1. role=P/H (owns Postgres): a raw Kafka producer anywhere in the repo is a
 #      hard failure — domain events must flow exclusively through the
 #      transactional outbox (platform-shared-go/outbox) + Debezium CDC.
@@ -36,7 +38,7 @@ on:
   workflow_call:
     inputs:
       role:
-        description: "This repo's family role per ENTERPRISE_NOTIFICATION_PATTERN.md §7: P (owns Postgres, outbox-only) | H (notification hub, outbox-only) | DK (no Postgres, direct-Kafka producer) | Hybrid (owns Postgres AND one named latency-critical direct-Kafka stream) | E (true exception, no events) | Bridge (the sanctioned CDC-polling canonicalizer, e.g. event-publisher-core)."
+        description: "This repo's messaging role (messaging.role in core-docs catalog/schema/service.schema.json): P (owns Postgres, outbox-only) | H (notification hub, outbox-only) | DK (no Postgres, direct-Kafka producer) | Hybrid (owns Postgres AND one named latency-critical direct-Kafka stream) | E (true exception, no events) | Bridge (the sanctioned CDC-polling canonicalizer, e.g. event-publisher-core)."
         required: true
         type: string
       allowed_topics:
