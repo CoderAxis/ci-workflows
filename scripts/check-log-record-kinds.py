@@ -167,7 +167,7 @@ def go_files(root: Path, layout: str) -> list[tuple[Path, str]]:
         hub = hub_layout.Hub(root)
         found = ((path, hub.logical(path)) for path in hub.rglob(SCAN_ROOTS, "*.go"))
     else:
-        found = ((path, str(path.relative_to(root))) for path in root.rglob("*.go"))
+        found = ((path, path.relative_to(root).as_posix()) for path in root.rglob("*.go"))
     out: list[tuple[Path, str]] = []
     for path, rel in found:
         if skipped(Path(rel).parts):
@@ -228,7 +228,7 @@ def logical(rel: str, prefix: str) -> str:
 
 
 def in_logging_package(rel: str) -> bool:
-    return under_package(rel, str(LOGGING_PACKAGE))
+    return under_package(rel, LOGGING_PACKAGE.as_posix())
 
 
 def check_discriminator(corpus: list[tuple[str, str]], allowlist: set[str]) -> list[str]:
