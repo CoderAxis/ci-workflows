@@ -46,7 +46,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, posix, relative as nativeRelative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The manifest is owned by frontend-core, which owns the packages it declares, so
@@ -103,6 +103,29 @@ function fail(what, detail) {
 
 function abs(p) {
   return join(REPO_ROOT, p);
+}
+
+/**
+ * A relative path spelled with `/`, whatever the platform. Everything these are
+ * compared with -- tsconfig globs and aliases, workspace members, Dockerfile lines,
+ * the manifest -- is written with `/`, so the `\` node returns on Windows matches
+ * none of them and reports drift in a tree that has none.
+ */
+function relative(from, to) {
+  return nativeRelative(from, to).split(sep).join('/');
+}
+
+/**
+ * Whether any file under dir has a name ending in suffix. Read with node rather than
+ * `find`, because on Windows that name is an unrelated program: the call failed and
+ * the answer became "no" without anyone being told.
+ */
+function shipsFileEndingWith(dir, suffix) {
+  return readdirSync(dir, { withFileTypes: true }).some((entry) =>
+    entry.isDirectory()
+      ? shipsFileEndingWith(join(dir, entry.name), suffix)
+      : entry.name.endsWith(suffix),
+  );
 }
 
 /** Resolve a path to its real location, or null when it does not exist. */
@@ -366,7 +389,7 @@ for (const [appName, app] of apps) {
   if (consumes.length === 0) continue;
   if (!present(appName, app)) continue;
 
-  const dockerfile = join(app.path, 'Dockerfile');
+  const dockerfile = posix.join(app.path, 'Dockerfile');
   if (!existsSync(abs(dockerfile))) {
     fail(appName, `consumes shared packages but has no Dockerfile at ${dockerfile}`);
     continue;
@@ -497,7 +520,7 @@ for (const [appName, app] of apps) {
   if (consumes.length === 0) continue;
   if (!existsSync(abs(app.path))) continue; // reported once, in section 3
 
-  const tsconfigPath = join(app.path, 'tsconfig.app.json');
+  const tsconfigPath = posix.join(app.path, 'tsconfig.app.json');
   if (!existsSync(abs(tsconfigPath))) {
     fail(appName, `consumes shared packages but has no ${tsconfigPath}`);
     continue;
@@ -537,14 +560,7 @@ for (const [appName, app] of apps) {
     for (const kind of ['spec', 'stories']) {
       const pkgSourceDir = join(abs(spec.local.path), dir);
       if (!existsSync(pkgSourceDir)) continue;
-      let ships = false;
-      try {
-        ships = execFileSync('find', [pkgSourceDir, '-name', `*.${kind}.ts`, '-print', '-quit'], {
-          encoding: 'utf8',
-        }).trim().length > 0;
-      } catch {
-        ships = false;
-      }
+      const ships = shipsFileEndingWith(pkgSourceDir, `.${kind}.ts`);
       if (ships && !exclude.some((glob) => glob.startsWith(base) && glob.endsWith(`.${kind}.ts`))) {
         fail(appName, `${tsconfigPath} exclude is missing ${base}**/*.${kind}.ts, and ` +
           `${pkgName} really ships ${kind} files.\n` +
@@ -570,7 +586,7 @@ for (const [appName, app] of apps) {
   // The path aliases in tsconfig.json are the other half of the same spelling: tsc and
   // Jest resolve @inboxxhq/* through them, so an alias still pointing at the old path
   // compiles nothing a deep import reaches and fails only where it is used.
-  const baseTsconfigPath = join(app.path, 'tsconfig.json');
+  const baseTsconfigPath = posix.join(app.path, 'tsconfig.json');
   if (existsSync(abs(baseTsconfigPath))) {
     let base = null;
     try {
