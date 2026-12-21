@@ -322,6 +322,27 @@ for layout in LAYOUTS:
            and got[1].count("::error::") == 1 and "has no emitter" not in got[1],
            f"record kinds ({layout}): repo layout must read one repository as before; got {got}")
 
+# On Windows a relative path is spelled with a backslash, while the control file's allowlist uses
+# `/`. Until 2026-12-21 every allowlisted file was reported there, which refused pushes of
+# repositories that are correct. CI has no Windows machine, so the paths are Windows ones here.
+_lrk_spec = importlib.util.spec_from_file_location("lrk", HERE / "check-log-record-kinds.py")
+lrk = importlib.util.module_from_spec(_lrk_spec)
+sys.modules["lrk"] = lrk
+_lrk_spec.loader.exec_module(lrk)
+
+
+class WindowsRoot(pathlib.PureWindowsPath):
+    def rglob(self, _pattern: str):
+        return [pathlib.PureWindowsPath(self) / "internal" / "webhook.go"]
+
+
+rels = [rel for _, rel in lrk.go_files(WindowsRoot("C:/hub/inboxxhq-org-service"), "repo")]
+expect(rels == ["internal/webhook.go"],
+       f"record kinds (Windows paths): a path must be spelled with `/`; got {rels}")
+lrk.LOGGING_PACKAGE = pathlib.PureWindowsPath("shared/platform-shared-go/logging")
+expect(lrk.in_logging_package("platform-shared-go/logging/records.go"),
+       "record kinds (Windows paths): the catalogue's own package must stay exempt")
+
 
 # --- check-contract-classification.py ------------------------------------------------------------
 
