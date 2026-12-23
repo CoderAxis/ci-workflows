@@ -1,0 +1,74 @@
+# Which repositories merge a person's pull request by itself once its CI is green.
+#
+# Read by scripts/auto_merge.py, which cascade-reconcile.yaml runs when called with
+# `auto_merge_only` (coderaxis/core-docs .github/workflows/auto-merge.yaml, every 10 minutes).
+#
+# WHY. Merging to main already deploys to dev, and dev promotes to staging once healthy. The release
+# bot's bump PRs merged themselves; a person's green PR waited for someone to press the button, so
+# "CI passed" did not mean "on dev". This closes that gap.
+#
+# TO HOLD A PR BACK: keep it a draft, or give it one of `hold_labels`. Turning auto-merge off on the
+# PR is not enough on its own, because the next run turns it on again.
+#
+# NEVER LISTED: inboxxhq-infra. Its pull requests include production promotions, which a code owner
+# reviews (RFC-0020 / ADR-0051). scripts/test_auto_merge.py fails if it appears here.
+# Libraries are not listed either: their main requires no status check, so nothing would hold a
+# merge until CI is green. The script refuses any repository in that state.
+
+owner: InboxxHQ-CoderAxis
+
+# Only pull requests opened at or after this moment. Older ones were green against a main that has
+# since moved on, and merging them all on the first run would put weeks-old changes on dev at once.
+opened_since: "2026-12-23T11:00:00Z"
+
+hold_labels:
+  - needs-manual-review
+  - do-not-merge
+  - hold
+
+repositories:
+  - inboxxhq-ai-service
+  - inboxxhq-analytics-service
+  - inboxxhq-announcement-service
+  - inboxxhq-auth-service
+  - inboxxhq-authz-service
+  - inboxxhq-billing-service
+  - inboxxhq-call-routing-service
+  - inboxxhq-campaign-service
+  - inboxxhq-chat-guard-service
+  - inboxxhq-chat-search-service
+  - inboxxhq-chat-service
+  - inboxxhq-chat-sync-service
+  - inboxxhq-communication-service
+  - inboxxhq-compliance-service
+  - inboxxhq-configuration-service
+  - inboxxhq-customer-service
+  - inboxxhq-dashboard-service
+  - inboxxhq-demo-service
+  - inboxxhq-device-service
+  - inboxxhq-e2ee-service
+  - inboxxhq-edge-gateway
+  - inboxxhq-event-gateway
+  - inboxxhq-identity-service
+  - inboxxhq-ledger-service
+  - inboxxhq-media-processing-service
+  - inboxxhq-media-service
+  - inboxxhq-notification-service
+  - inboxxhq-observability-service
+  - inboxxhq-order-service
+  - inboxxhq-org-bff
+  - inboxxhq-org-service
+  - inboxxhq-payment-service
+  - inboxxhq-platform-bff
+  - inboxxhq-platform-identity-service
+  - inboxxhq-presence-service
+  - inboxxhq-product-service
+  - inboxxhq-realtime-gateway
+  - inboxxhq-stripe-adapter-service
+  - inboxxhq-subscription-service
+  - inboxxhq-twilio-adapter-service
+  - inboxxhq-user-service
+  - inboxxhq-voice-ai-agent-service
+  - inboxxhq-voice-gateway
+  - inboxxhq-web-app
+  - inboxxhq-web-console
