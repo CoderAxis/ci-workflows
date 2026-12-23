@@ -767,7 +767,8 @@ def test_coalescing_workflow_wiring() -> None:
     check("...and passes it to the planner", "--policy .reconcile-central/controls/release-cascade.yaml" in pl["run"], True)
     check("reconcile permissions are unchanged",
           (rec["permissions"], {k: v.get("permissions") for k, v in rec["jobs"].items()}),
-          ({}, {"plan": {"contents": "read", "id-token": "write"},
+          ({}, {"auto-merge": {"contents": "read", "id-token": "write"},
+                "plan": {"contents": "read", "id-token": "write"},
                 "bump": {"contents": "read", "id-token": "write"},
                 "frontends": {"contents": "read", "id-token": "write"},
                 "report": None}))

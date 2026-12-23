@@ -1023,6 +1023,11 @@ jobs:
       - name: keep-prs-fresh (which PRs are updated, and how)
         run: python3 scripts/test_keep_prs_fresh.py
 
+      # Which people's PRs merge themselves when green, that infra is never among them, and that a
+      # repository whose main requires no check is refused rather than merged before its CI.
+      - name: auto-merge (which PRs merge themselves, and where)
+        run: python3 scripts/test_auto_merge.py
+
       # The composite action is what the workflows actually call, so an output added to the script
       # but not surfaced by the action resolves to an empty string at runtime - and an empty
       # consumers list is a fan-out that notifies nobody, silently.
