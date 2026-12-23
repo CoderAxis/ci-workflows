@@ -71,9 +71,10 @@ def run(prs: dict, rules: dict, merge=(0, ""), args=()) -> tuple[int, list[tuple
 
     with tempfile.TemporaryDirectory() as d:
         f = Path(d) / "p.yaml"
-        f.write_text(yaml.safe_dump({"owner": "o", "opened_since": "2027-01-01T00:00:00Z",
-                                     "hold_labels": ["hold"], "repositories": ["a", "b"]}), "utf-8")
-        old, am.gh, argv0, sys.argv = am.gh, fake, sys.argv, ["x", "--policy", str(f), *args]
+        f.write_text(yaml.safe_dump({"hold_labels": ["hold"], "groups": [
+            {"owner": "o", "opened_since": "2027-01-01T00:00:00Z", "repositories": ["a", "b"]},
+            {"owner": "p", "opened_since": "2027-01-01T00:00:00Z", "repositories": ["c"]}]}), "utf-8")
+        old, am.gh, argv0, sys.argv = am.gh, fake, sys.argv, ["x", "--policy", str(f), "--owner", "o", *args]
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
@@ -98,6 +99,8 @@ expect(code == 0 and merges == [], "a dry run changes nothing")
 code, merges, _ = run({"o/a": [pr(7)], "o/b": [pr(9)]}, {"b": CHECKS}, args=("--only", "b"))
 expect(code == 0 and [m[2] for m in merges] == ["9"], "--only limits the run")
 expect(run({}, {}, args=("--only", "zzz"))[0] == 1, "--only refuses a repository not in the policy")
+code, merges, out = run({}, {}, args=("--only", "c", "--list-repositories"))
+expect(code == 0 and out.strip() == "", "--only naming another owner's repository leaves this one nothing")
 expect(run({"o/a": [pr(7)], "o/b": []}, {"a": CHECKS}, (1, "Pull request is not mergeable"))[0] == 0,
        "a conflict found at merge time is the author's, not a failure")
 expect(run({"o/a": [pr(7)], "o/b": []}, {"a": CHECKS}, (1, "HTTP 403: Resource not accessible"))[0] == 1,
@@ -105,9 +108,13 @@ expect(run({"o/a": [pr(7)], "o/b": []}, {"a": CHECKS}, (1, "HTTP 403: Resource n
 
 print("controls/auto-merge.yaml")
 real = am.load_policy(str(POLICY_FILE))
-expect("inboxxhq-infra" not in real["repositories"], "infra, and so production, is never listed")
-expect(len(set(real["repositories"])) == len(real["repositories"]) > 0, "no repository twice")
-expect("needs-manual-review" in real["hold"], "the label the bump jobs use holds a PR here too")
+listed = [n for g in real.values() for n in g["repositories"]]
+expect("inboxxhq-infra" not in listed, "infra, and so production, is never listed")
+expect("ai-core" not in listed, "ai-core, whose changes void paid AI test passes, is never listed")
+expect(len(set(listed)) == len(listed) and all(g["repositories"] for g in real.values()),
+       "no repository twice, no empty group")
+expect(all("needs-manual-review" in g["hold"] for g in real.values()),
+       "the label the bump jobs use holds a PR here too")
 
 print("cascade-reconcile.yaml")
 wf = yaml.safe_load((ROOT / ".github/workflows/cascade-reconcile.yaml").read_text("utf-8"))
@@ -116,7 +123,10 @@ expect(jobs["auto-merge"]["if"] == "${{ inputs.auto_merge_only }}", "auto-merge 
 expect(jobs["plan"]["if"] == "${{ !inputs.auto_merge_only }}", "and then nothing is bumped")
 expect("!inputs.auto_merge_only" in jobs["report"]["if"], "nor reported as a failed bump")
 expect("inputs.auto_merge_only" in wf["concurrency"]["group"], "and it never queues behind the bumps")
+expect(set(jobs["auto-merge"]["strategy"]["matrix"]["owner"]) == set(real), "one job per group")
 steps = jobs["auto-merge"]["steps"]
+expect(all(s.get("if") == "steps.policy.outputs.repositories != ''" for s in steps[2:]),
+       "no token is minted for an empty list, which would reach every repository")
 mint = next(s for s in steps if "ci-app-token" in s.get("uses", ""))["with"]
 expect(mint["scope"] == "publish" and "steps.policy.outputs.repositories" in mint["repositories"],
        "the release bot's token reaches the listed repositories and no others")
