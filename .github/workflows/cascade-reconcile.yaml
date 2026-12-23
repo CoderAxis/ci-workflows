@@ -106,8 +106,12 @@ concurrency:
 
 jobs:
   auto-merge:
-    name: Set green pull requests to merge
+    name: Set green pull requests to merge (${{ matrix.owner }})
     if: ${{ inputs.auto_merge_only }}
+    strategy:
+      fail-fast: false
+      matrix:
+        owner: [InboxxHQ-CoderAxis, CoderAxis] # the groups in controls/auto-merge.yaml
     runs-on: inboxxhq-ci
     timeout-minutes: 15
     permissions:
@@ -128,23 +132,30 @@ jobs:
         id: policy
         env:
           ONLY: ${{ inputs.only }}
+          OWNER: ${{ matrix.owner }}
         run: |
           set -euo pipefail
           python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --upgrade PyYAML
           repos="$(python3 .auto-merge-central/scripts/auto_merge.py \
-            --policy .auto-merge-central/controls/auto-merge.yaml --only "${ONLY}" --list-repositories)"
+            --policy .auto-merge-central/controls/auto-merge.yaml --owner "${OWNER}" \
+            --only "${ONLY}" --list-repositories)"
           echo "repositories=${repos}" >> "${GITHUB_OUTPUT}"
 
+      # Skipped when `only` names none of this owner's: an empty list would mint a token for
+      # every repository the bot is installed on.
       - name: Mint a release-bot token for those repositories
         id: bottoken
+        if: steps.policy.outputs.repositories != ''
         uses: coderaxis/ci-workflows/ci-app-token@v1
         with:
           scope: publish
-          owner: InboxxHQ-CoderAxis
+          owner: ${{ matrix.owner }}
           repositories: ${{ steps.policy.outputs.repositories }}
 
       - name: Turn on auto-merge
+        if: steps.policy.outputs.repositories != ''
         env:
+          OWNER: ${{ matrix.owner }}
           GH_TOKEN: ${{ steps.bottoken.outputs.token }}
           ONLY: ${{ inputs.only }}
           DRY_RUN: ${{ inputs.dry_run }}
@@ -153,7 +164,7 @@ jobs:
           args=()
           if [[ "${DRY_RUN}" == "true" ]]; then args=(--dry-run); fi
           python3 .auto-merge-central/scripts/auto_merge.py \
-            --policy .auto-merge-central/controls/auto-merge.yaml --only "${ONLY}" "${args[@]}"
+            --policy .auto-merge-central/controls/auto-merge.yaml --owner "${OWNER}" --only "${ONLY}" "${args[@]}"
 
   plan:
     name: Plan - who is behind

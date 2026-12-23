@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Turn on auto-merge for people's pull requests, so a green CI is what merges them.
 
-  GH_TOKEN=<release bot token> python3 scripts/auto_merge.py --policy controls/auto-merge.yaml
-  python3 scripts/auto_merge.py --policy controls/auto-merge.yaml --list-repositories
+  GH_TOKEN=<release bot token> python3 scripts/auto_merge.py --policy controls/auto-merge.yaml \
+    --owner InboxxHQ-CoderAxis
+  python3 scripts/auto_merge.py --policy controls/auto-merge.yaml \
+    --owner CoderAxis --list-repositories
 
 GitHub does the waiting: a PR with auto-merge on merges when its required checks pass, and never
 before. That holds only where the default branch requires a check, so a repository that requires
 none is refused before any of its PRs is touched.
 
-Left alone: drafts, held labels, PRs opened before the policy's `opened_since`, forks, PRs into any
+Left alone: drafts, held labels, PRs opened before the group's `opened_since`, forks, PRs into any
 other branch, and PRs opened by a bot (the bump jobs decide those themselves, and withhold
 auto-merge from a major bump or a failed gate on purpose).
 
@@ -42,10 +44,15 @@ def when(text: str) -> datetime:
     return t
 
 
-def load_policy(path: str) -> dict:
+def load_policy(path: str) -> dict[str, dict]:
+    """owner -> its group. One group per owner, because a bot token is minted per owner."""
     doc = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    return {"owner": doc["owner"], "since": when(doc["opened_since"]),
-            "hold": {x.lower() for x in doc["hold_labels"]}, "repositories": doc["repositories"]}
+    hold = {x.lower() for x in doc["hold_labels"]}
+    groups = {g["owner"]: {"owner": g["owner"], "since": when(g["opened_since"]), "hold": hold,
+                           "repositories": g["repositories"]} for g in doc["groups"]}
+    if len(groups) != len(doc["groups"]):
+        raise ValueError(f"{path}: an owner has two groups")
+    return groups
 
 
 def decide(pr: dict, policy: dict) -> tuple[bool, str]:
@@ -104,14 +111,16 @@ def enable(repo: str, pr: dict) -> tuple[str, str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--policy", required=True)
+    ap.add_argument("--owner", required=True)
     ap.add_argument("--only", default="", help="space-separated repository names")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--list-repositories", action="store_true")
     a = ap.parse_args()
-    policy = load_policy(a.policy)
+    groups = load_policy(a.policy)
+    policy = groups[a.owner]
     names = policy["repositories"]
     only = a.only.split()
-    unknown = sorted(set(only) - set(names))
+    unknown = sorted(set(only) - {n for g in groups.values() for n in g["repositories"]})
     if unknown:
         print(f"::error::not in {a.policy}: {', '.join(unknown)}")
         return 1
