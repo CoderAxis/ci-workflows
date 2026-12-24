@@ -22,6 +22,9 @@
 #                                    per-repo go.mod churn.
 #   MIGRATE_CMD           (optional) explicit override of the migrate step for
 #                                    a repo that does not fit the auto-ladder.
+#   BASE_REF              (optional) the branch a pull request merges into. When
+#                                    the change folds the migration chain into
+#                                    one base file, prove the two the same.
 #
 # The caller repo is checked out at $PWD (this script runs from its root).
 #
@@ -47,9 +50,10 @@
 # *-core-postgres repo's migration SQL MUST live at the exact path
 # schema/migrations/ (sqlc query files under sql/queries/ are the one other
 # allowed .sql location — not a migration). A repo that owns any DDL at all
-# must ship AT LEAST the paired schema/migrations/000001_init.up.sql +
-# 000001_init.down.sql baseline (every migration is a split .up.sql/.down.sql
-# pair — no bare/combined .sql files). Additional forward migrations
+# must ship AT LEAST one baseline pair (every migration is a split
+# .up.sql/.down.sql pair — no bare/combined .sql files): 000001_init, or, once
+# the chain has been folded (scripts/fold-migrations.py), NNNNNN_baseline as the
+# first migration, NNNNNN being the last migration it replaced. Additional forward migrations
 # (000002_*, 000003_*, ...) are explicitly ALLOWED and expected to accumulate
 # over time — this guardrail only fixes the PATH and the INIT PAIR, it never
 # caps the migration count. A repo with zero .sql files anywhere is exempt
@@ -160,15 +164,15 @@ static_lint() {
 #      full-dump left over from before a squash, a service-local migrations/
 #      copy, etc. — is a violation: it is either an actively-diverging second
 #      SSOT or dead legacy cruft, and either way must not exist.
-#   2. schema/migrations/ existing without the required baseline pair
-#      000001_init.up.sql + 000001_init.down.sql.
+#   2. schema/migrations/ existing without a baseline: the pair
+#      000001_init.up.sql + 000001_init.down.sql, or a fold as the first migration.
 #   3. any file under schema/migrations/ that isn't a well-formed
 #      NNNNNN_name.up.sql / NNNNNN_name.down.sql, or an .up.sql with no
 #      matching .down.sql (and vice versa).
 # Additional forward migrations beyond 000001 are explicitly welcome — this
 # never caps how many migrations a repo may accumulate.
 check_schema_layout() {
-  log "checking schema/migrations path + init-pair layout"
+  log "checking schema/migrations path + baseline layout"
 
   local stray=() f
   while IFS= read -r -d '' f; do
@@ -196,12 +200,12 @@ check_schema_layout() {
     return
   fi
 
-  if [[ ! -f schema/migrations/000001_init.up.sql ]]; then
-    echo "::error::schema/migrations/ exists but is missing the required baseline schema/migrations/000001_init.up.sql"
-    exit 1
-  fi
-  if [[ ! -f schema/migrations/000001_init.down.sql ]]; then
-    echo "::error::schema/migrations/ exists but is missing schema/migrations/000001_init.down.sql — every migration ships as a split .up.sql/.down.sql pair, never a lone .up.sql"
+  local first
+  first="$(find schema/migrations -maxdepth 1 -type f -name '*.up.sql' -printf '%f\n' | sort | head -1)"
+  if [[ "${first}" != "000001_init.up.sql" ]] &&
+     ! { [[ "${first}" == [0-9][0-9][0-9][0-9][0-9][0-9]_baseline.up.sql ]] &&
+         grep -qE '^-- dbmigrate:folded ' "schema/migrations/${first}"; }; then
+    echo "::error::the first migration must be schema/migrations/000001_init.up.sql or a fold named NNNNNN_baseline.up.sql (ci-workflows scripts/fold-migrations.py); found: ${first:-none}"
     exit 1
   fi
 
@@ -229,6 +233,14 @@ check_schema_layout() {
 
   [[ "${bad}" -eq 0 ]] || exit 1
   log "schema/migrations layout OK"
+}
+
+# check_fold — a change that replaces the chain with one base file must leave the same
+# database. Nothing to do for any other change, or after the merge, when the chain is no
+# longer on the base branch to compare with.
+check_fold() {
+  [[ -n "${BASE_REF:-}" ]] || return 0
+  python3 "$(dirname "${BASH_SOURCE[0]}")/fold-migrations.py" check --base-ref "${BASE_REF}"
 }
 
 apply_migrations() {
@@ -336,6 +348,7 @@ verify_outbox() {
 }
 
 check_schema_layout
+check_fold
 apply_migrations
 verify_outbox
 log "schema-compatibility OK"

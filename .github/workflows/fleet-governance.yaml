@@ -170,8 +170,8 @@ jobs:
   # inbound route). A declared journey entry point that no service implements - one of them is
   # allowlisted as public in two surface files and given its own rate-limit bucket, which is the
   # platform configured in detail to rate-limit a 404. And a journey stage naming an endpoint no
-  # contract publishes: org-bff registers four /org/products/menu-assets routes, the app posts to
-  # one of them, WF-PRODUCT-CREATION declares it, and org-bff's docs/openapi.json describes none.
+  # contract publishes: org-bff registers four /org/products/catalogue-assets routes, the app posts
+  # to one of them, WF-PRODUCT-CREATION declares it, and org-bff's docs/openapi.json describes none.
   #
   # One job rather than four, because the expensive part is the assembly and all four read the
   # same trees. They are separate STEPS, so the log names which gate failed.
@@ -350,6 +350,7 @@ jobs:
           fi
 
       - name: Assemble the fleet
+        id: fleet
         shell: bash
         env:
           PLANNED: ${{ steps.plan.outputs.planned }}
@@ -609,7 +610,16 @@ jobs:
       # (the PRDs and journeys the chain starts from), the Go contracts checkout (gRPC method
       # names) and this repository's controls (the ids an ADR's enforced_by may cite). The
       # fleet token already covers both accounts, so plain clones work.
+      #
+      # This step and the build below run whenever the fleet was assembled, even after an earlier
+      # gate failed: they judge nothing, and the requirement-chain artifact produced at the end of
+      # the job needs both. Gating them on every gate above meant that one red gate anywhere - an
+      # undeclared gRPC edge merged in a BFF, say - left core-docs with no copy of the artifact to
+      # refresh from until somebody fixed that unrelated gate. The gates themselves keep the
+      # default: each still runs only when every gate before it passed.
       - name: Assemble what the requirement chain reads beyond the fleet
+        id: chain-trees
+        if: ${{ !cancelled() && steps.fleet.outcome == 'success' }}
         shell: bash
         env:
           BRAND_OWNER: ${{ inputs.brand_owner }}
@@ -634,7 +644,9 @@ jobs:
             [ -d "$d/.git" ] || { echo "::error::$d is absent, so the requirement chain cannot be read"; exit 1; }
           done
 
-      - name: Every link of the requirement chain resolves (ihq audit)
+      - name: Build ihq from the assembled CLI
+        id: ihq
+        if: ${{ !cancelled() && steps.chain-trees.outcome == 'success' }}
         shell: bash
         env:
           CLI_PATH: ${{ inputs.cli_path }}
@@ -647,15 +659,91 @@ jobs:
             exit 1
           }
           (cd "${CLI_PATH}" && go build -o "${RUNNER_TEMP}/ihq" ./cmd/ihq)
-          "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --fail-on error --min-severity warning --no-color --links none
 
-      # The committed projection the docs site renders must be the one this fleet produces.
-      # A stale artifact is a page telling readers something the workspace no longer says.
-      - name: The committed requirement-chain artifact matches the fleet
+      - name: Every link of the requirement chain resolves (ihq audit)
         shell: bash
         run: |
           set -euo pipefail
-          "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --check-report --no-color --links none
+          "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --fail-on error --min-severity warning --no-color --links none
+
+      # The committed projection the docs site, the capability hubs and the weekly digest read.
+      #
+      # WHY NOT "MATCHES THE FLEET". This step used to compare the committed artifact byte for byte
+      # with this run. The artifact projects every repository assembled above into one file in
+      # core-docs, so a merge in ANY of them made it stale, and every open core-docs change then
+      # failed for findings it had never touched: on 2026-12-12 #109, #110, #112, #124 and #126
+      # were all red on chat-service and media-processing event declarations, the platform-bff
+      # operation count and an order-service suite claim. Regenerating was no remedy either: it
+      # needed a workspace with all of those repositories at their main, which no laptop holds,
+      # and the next merge anywhere undid it. A gate a change cannot pass by being right is not
+      # a gate on the change.
+      #
+      # So a change is judged on its own effect. The fleet is read once and core-docs twice, as
+      # the change has it and at the commit it is measured from, so the two artifacts differ by
+      # the change and by nothing merged elsewhere; the change must commit what it alters, and is
+      # never failed for what it does not (ihq audit --report-base, audit.JudgeOwnEffect). Drift
+      # merged elsewhere is reported here and refreshed from the artifact the next step uploads.
+      #
+      # The base: a pull request's checkout is the merge commit GitHub made, whose first parent is
+      # the base it merged onto. Read from the commit object, because the clone is shallow and a
+      # shallow clone resolves HEAD^1 to nothing. A push is measured from the commit the branch
+      # pointed at before it, which covers every commit in the push. A scheduled or dispatched run
+      # judges no change, so its base is the commit itself and it only reports the drift.
+      - name: The committed requirement-chain artifact carries this change's own effect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            pull_request | pull_request_target)
+              base="$(git -C "${DOCS_PATH}" cat-file -p HEAD | sed -n 's/^parent //p' | head -n 1)" ;;
+            push)
+              base="${PUSH_BEFORE}" ;;
+            *)
+              base="" ;;
+          esac
+          # A new branch pushes from the all-zero commit, and a merge commit with no parent line
+          # cannot happen on a pull request; both leave no change to measure.
+          if [ -z "${base}" ] || [ -z "${base//0/}" ]; then
+            base="$(git -C "${DOCS_PATH}" rev-parse HEAD)"
+          fi
+          base_dir="${RUNNER_TEMP}/core-docs-base"
+          # Outside the workspace on purpose: ihq discovers repositories by walking it, and a
+          # second core-docs there would be read as part of the fleet.
+          git -C "${DOCS_PATH}" fetch --quiet --no-tags --depth 1 origin "${base}"
+          git -C "${DOCS_PATH}" worktree add --quiet --detach "${base_dir}" "${base}"
+          echo "measuring this change from ${DOCS_PATH} at ${base}"
+          "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --check-report --report-base "${base_dir}" \
+            --no-color --links none
+
+      # What this fleet produces, for whoever regenerates the committed artifact: a change that has
+      # to carry its own effect, or a refresh of drift merged elsewhere. It is the one copy made
+      # from every repository at its main, which a workspace on a laptop rarely is. Written into
+      # this run's throwaway checkout, after the check above has read the committed one, and
+      # produced even when an earlier gate failed, since that is when somebody needs it: the
+      # trees and the build it reads run whenever the fleet was assembled.
+      - name: Produce the requirement-chain artifact this fleet yields
+        id: chain-artifact
+        if: ${{ !cancelled() && steps.ihq.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/ihq" --workspace "$(pwd)" audit --report --no-color --links none
+          echo "produced=true" >> "${GITHUB_OUTPUT}"
+          echo "::notice::requirement-chain artifact from this fleet: gh run download ${GITHUB_RUN_ID}" \
+               "-R ${GITHUB_REPOSITORY} -n requirement-chain -D generated/requirement-chain"
+
+      - name: Upload the requirement-chain artifact this fleet yields
+        if: ${{ !cancelled() && steps.chain-artifact.outputs.produced == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: requirement-chain
+          path: ${{ inputs.docs_path }}/generated/requirement-chain/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
 
   # ── API contracts ─────────────────────────────────────────────────────────────────────────
   # Closes the hole G3 left: it globbed contracts/ for a *.json and passed if one existed, so a

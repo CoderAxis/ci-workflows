@@ -1,0 +1,153 @@
+# Which repositories merge a person's pull request by itself once its CI is green.
+#
+# Read by scripts/auto_merge.py, which cascade-reconcile.yaml runs when called with
+# `auto_merge_only` (coderaxis/core-docs .github/workflows/auto-merge.yaml, every 10 minutes).
+#
+# WHY. Merging to main already deploys to dev, and dev promotes to staging once healthy. The release
+# bot's bump PRs merged themselves; a person's green PR waited for someone to press the button, so
+# "CI passed" did not mean "on dev". This closes that gap.
+#
+# TO HOLD A PR BACK: keep it a draft, or give it one of `hold_labels`. Turning auto-merge off on the
+# PR is not enough on its own, because the next run turns it on again.
+#
+# NEVER LISTED: inboxxhq-infra. Its pull requests include production promotions, which a code owner
+# reviews (RFC-0020 / ADR-0051). scripts/test_auto_merge.py fails if it appears here.
+# NOR IS ai-core: a prompt or tool change there voids the paid AI test passes production needs, so
+# when it merges is a person's decision. The same test holds that.
+#
+# A repository belongs here only if a ruleset on its main requires a status check; without one
+# nothing would hold a merge until CI is green. The script refuses any repository in that state.
+
+hold_labels:
+  - needs-manual-review
+  - do-not-merge
+  - hold
+
+# `opened_since`: only pull requests opened at or after this moment. Older ones were green against a
+# main that has since moved on, and merging them all on the first run would land weeks-old changes
+# together.
+groups:
+  # Services, gateways and apps: a merge deploys to dev, then staging.
+  - owner: InboxxHQ-CoderAxis
+    opened_since: "2026-12-23T11:00:00Z"
+    repositories:
+      - inboxxhq-ai-service
+      - inboxxhq-analytics-service
+      - inboxxhq-announcement-service
+      - inboxxhq-auth-service
+      - inboxxhq-authz-service
+      - inboxxhq-billing-service
+      - inboxxhq-call-routing-service
+      - inboxxhq-campaign-service
+      - inboxxhq-chat-guard-service
+      - inboxxhq-chat-search-service
+      - inboxxhq-chat-service
+      - inboxxhq-chat-sync-service
+      - inboxxhq-communication-service
+      - inboxxhq-compliance-service
+      - inboxxhq-configuration-service
+      - inboxxhq-customer-service
+      - inboxxhq-dashboard-service
+      - inboxxhq-demo-service
+      - inboxxhq-device-service
+      - inboxxhq-e2ee-service
+      - inboxxhq-edge-gateway
+      - inboxxhq-event-gateway
+      - inboxxhq-identity-service
+      - inboxxhq-ledger-service
+      - inboxxhq-media-processing-service
+      - inboxxhq-media-service
+      - inboxxhq-notification-service
+      - inboxxhq-observability-service
+      - inboxxhq-order-service
+      - inboxxhq-org-bff
+      - inboxxhq-org-service
+      - inboxxhq-payment-service
+      - inboxxhq-platform-bff
+      - inboxxhq-platform-identity-service
+      - inboxxhq-presence-service
+      - inboxxhq-product-service
+      - inboxxhq-realtime-gateway
+      - inboxxhq-stripe-adapter-service
+      - inboxxhq-subscription-service
+      - inboxxhq-twilio-adapter-service
+      - inboxxhq-user-service
+      - inboxxhq-voice-ai-agent-service
+      - inboxxhq-voice-gateway
+      - inboxxhq-web-app
+      - inboxxhq-web-console
+
+  # Libraries: a merge releases a version, which reaches its services as a bump PR.
+  - owner: CoderAxis
+    opened_since: "2026-12-23T12:40:00Z"
+    repositories:
+      - ai-core-postgres
+      - analytics-core
+      - analytics-core-postgres
+      - announcement-core
+      - announcement-core-postgres
+      - auth-core
+      - auth-core-postgres
+      - authz-core
+      - authz-core-postgres
+      - billing-core
+      - billing-core-postgres
+      - call-routing-core
+      - call-routing-core-postgres
+      - campaign-core
+      - campaign-core-postgres
+      - chat-core
+      - chat-core-postgres
+      - chat-search-core
+      - chat-sync-core-postgres
+      - communication-core
+      - communication-core-postgres
+      - compliance-core
+      - compliance-core-postgres
+      - configuration-core
+      - configuration-core-postgres
+      - customer-core
+      - customer-core-postgres
+      - dashboard-core
+      - dashboard-core-postgres
+      - demo-core
+      - demo-core-postgres
+      - device-core
+      - device-core-postgres
+      - e2ee-core
+      - event-gateway-core
+      - identity-core
+      - identity-core-postgres
+      - ledger-core
+      - ledger-core-postgres
+      - media-core
+      - media-core-postgres
+      - media-processing-core
+      - media-processing-core-postgres
+      - message-dispatcher-core
+      - notification-core
+      - notification-core-postgres
+      - observability-core
+      - observability-core-postgres
+      - order-core
+      - order-core-postgres
+      - org-core
+      - org-core-postgres
+      - payment-core
+      - payment-core-postgres
+      - platform-identity-core
+      - platform-identity-core-postgres
+      - presence-core
+      - product-core
+      - product-core-postgres
+      - stripe-adapter-core
+      - stripe-adapter-core-postgres
+      - subscription-core
+      - subscription-core-postgres
+      - twilio-adapter-core
+      - user-core
+      - user-core-postgres
+      - voice-ai-agent-core
+      - voice-ai-agent-core-postgres
+      - voice-gateway-core
+      - voice-gateway-core-postgres

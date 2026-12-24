@@ -899,10 +899,25 @@ jobs:
           owner: ${{ steps.infra.outputs.owner }}
           repositories: ${{ steps.infra.outputs.name }}
 
+      # The pin-order guard (scripts/dev_pin_order.py) is this repository's own code, checked out at
+      # the same v1 the caller resolved this workflow from, so the workflow and its guard move
+      # together. Only the one file is fetched.
+      - name: Checkout the dev pin-order guard
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .ci-workflows-pin-order
+          sparse-checkout: scripts/dev_pin_order.py
+          sparse-checkout-cone-mode: false
+
       - name: Pin digest into dev overlay (first consumer)
         shell: bash
         env:
           GH_TOKEN: ${{ steps.pin_token.outputs.token }}
+          # Read-only, on this service's own repository: the guard asks the compare API whether
+          # this build's commit is behind the one dev already runs.
+          GH_REPO_TOKEN: ${{ github.token }}
           SERVICE_NAME: ${{ needs.resolve.outputs.service }}
           INFRA_REPO: ${{ inputs.infra_repo }}
         run: |
@@ -952,6 +967,21 @@ jobs:
             attempt=$((attempt + 1))
             git fetch --quiet origin main
             git reset --hard --quiet origin/main
+            # Two runs of one service can finish out of order: a rerun of an old run, or a slow
+            # build overtaken by a fast one. Pinning blindly let the older commit replace the newer
+            # one on dev (org-bff, 2026-12-01: #401 was dropped). Asked on every attempt, because a
+            # lost push race means another pin just landed. Exit 10 = dev already runs a commit that
+            # contains this one; any other failure of the guard pins, as this step always did.
+            order=0
+            python3 "${GITHUB_WORKSPACE}/.ci-workflows-pin-order/scripts/dev_pin_order.py" \
+              --infra-root . --service "${SERVICE_NAME}" --commit "${GITHUB_SHA}" \
+              --repo "${GITHUB_REPOSITORY}" || order=$?
+            if [ "${order}" -eq 10 ]; then
+              pushed="older"; break
+            fi
+            if [ "${order}" -ne 0 ]; then
+              echo "::warning::dev pin-order guard failed (exit ${order}); pinning as before"
+            fi
             bash scripts/gitops-set-image.sh "${SERVICE_NAME}" dev "${{ steps.build.outputs.image_ref }}"
             CONTRACT_VERSION="${{ inputs.api_contract_version }}" \
               bash scripts/write-release-metadata.sh "${SERVICE_NAME}" dev "${{ steps.build.outputs.image_ref }}" "${GITHUB_SHA}"
@@ -969,6 +999,10 @@ jobs:
             sleep $(( (RANDOM % 6) + 2 ))
           done
             test -n "${pushed}" || { echo "::error::failed to pin dev overlay within deadline"; exit 1; }
+            if [ "${pushed}" = "older" ]; then
+              echo "Not pinned: dev already runs a newer commit of ${SERVICE_NAME}, which contains this build's changes."
+              exit 0
+            fi
             echo "Argo CD reconciles dev; on Synced+Healthy it triggers promotion of this exact digest to staging."
 
   # Delivery had no failure notification of any kind, across every repository that calls this
