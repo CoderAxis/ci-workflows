@@ -322,6 +322,27 @@ for layout in LAYOUTS:
            and got[1].count("::error::") == 1 and "has no emitter" not in got[1],
            f"record kinds ({layout}): repo layout must read one repository as before; got {got}")
 
+# On Windows a relative path is spelled with a backslash, while the control file's allowlist uses
+# `/`. Until 2026-12-21 every allowlisted file was reported there, which refused pushes of
+# repositories that are correct. CI has no Windows machine, so the paths are Windows ones here.
+_lrk_spec = importlib.util.spec_from_file_location("lrk", HERE / "check-log-record-kinds.py")
+lrk = importlib.util.module_from_spec(_lrk_spec)
+sys.modules["lrk"] = lrk
+_lrk_spec.loader.exec_module(lrk)
+
+
+class WindowsRoot(pathlib.PureWindowsPath):
+    def rglob(self, _pattern: str):
+        return [pathlib.PureWindowsPath(self) / "internal" / "webhook.go"]
+
+
+rels = [rel for _, rel in lrk.go_files(WindowsRoot("C:/hub/inboxxhq-org-service"), "repo")]
+expect(rels == ["internal/webhook.go"],
+       f"record kinds (Windows paths): a path must be spelled with `/`; got {rels}")
+lrk.LOGGING_PACKAGE = pathlib.PureWindowsPath("shared/platform-shared-go/logging")
+expect(lrk.in_logging_package("platform-shared-go/logging/records.go"),
+       "record kinds (Windows paths): the catalogue's own package must stay exempt")
+
 
 # --- check-contract-classification.py ------------------------------------------------------------
 
@@ -579,8 +600,9 @@ def topology_tree(layout: str) -> tuple[pathlib.Path, str]:
     return root, app
 
 
-def topology(root: pathlib.Path, cwd: pathlib.Path | None = None, *args: str):
-    argv = [node, str(HERE / "check-shared-package-topology.mjs"), *args]
+def topology(root: pathlib.Path, cwd: pathlib.Path | None = None, *args: str,
+             node_args: tuple[str, ...] = ()):
+    argv = [node, *node_args, str(HERE / "check-shared-package-topology.mjs"), *args]
     if cwd is None:
         argv += ["--root", str(root)]
     return subprocess.run(argv, capture_output=True, text=True, check=False, cwd=cwd or root)
@@ -631,6 +653,36 @@ if node is not None:
            "has no member matching", "an app the workspace does not include")
     broken(lambda r, a: write(r, {"frontend/frontend-core/package.json": "{}"}),
            "a real directory remains at the old path", "a second clone at the old path")
+
+    broken(lambda r, a: write(r, {
+               "core/frontend/frontend-core/packages/web-design/angular/nested/button.spec.ts": ""}),
+           "exclude is missing ../../../core/frontend/frontend-core/packages/web-design/angular/**/*.spec.ts",
+           "a package shipping spec files no exclude names")
+
+    # On Windows node spells a relative path with a backslash, while every file the check reads
+    # uses `/`. Until 2026-12-21 a correct tree there reported 26 problems, which refused every
+    # push of the frontend repositories. CI has no Windows machine, so node is told to spell
+    # paths that way here. Real drift must still fail.
+    preload = write(tmpdir(), {"windows-paths.cjs": """
+const path = require('node:path');
+const { relative } = path;
+path.relative = (from, to) => relative(from, to).split('/').join('\\\\');
+path.sep = '\\\\';
+require('node:module').syncBuiltinESMExports();
+"""}) / "windows-paths.cjs"
+    windows = ("--require", str(preload))
+    for layout in ("legacy", "owner-first"):
+        root, app = topology_tree(layout)
+        proc = topology(root, node_args=windows)
+        expect(proc.returncode == 0 and "topology OK" in proc.stdout,
+               f"check-shared-package-topology.mjs ({layout}, Windows paths): a correct tree must "
+               f"pass; got {proc.returncode} {proc.stdout} {proc.stderr}")
+    root, app = topology_tree("owner-first")
+    edit(root / app / "tsconfig.json", "../../../core/frontend/frontend-core/", "../frontend-core/")
+    proc = topology(root, node_args=windows)
+    expect(proc.returncode == 1 and 'maps "@inboxxhq/web-design"' in proc.stderr,
+           f"check-shared-package-topology.mjs (Windows paths): a path alias in the old spelling "
+           f"must fail; got {proc.returncode} {proc.stdout} {proc.stderr}")
 
     # A compat link at the old path is what the hub leaves while sessions still stand there:
     # reported, not failed.

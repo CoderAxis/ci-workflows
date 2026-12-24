@@ -174,8 +174,30 @@ check_producer_compliance() {
       # of role/ALLOWED_TOPICS — a DK/Hybrid repo consuming from the canonical
       # bus (e.g. chat/notification subscribing to cross-service domain
       # events) is correct, sanctioned usage, not a direct-Kafka violation.
-      local found_topics off_topics topic
-      found_topics="$(grep_go -oE '"inboxxhq\.[a-z0-9_.]+"' | sed -E 's/^[^:]+:[0-9]+:"//; s/"$//' | sort -u)"
+      #
+      # One literal is set aside before the comparison, matched whole: the
+      # company's registered DNS name, inboxxhq.com. It is the apex of every
+      # zone we run (dev., staging., preprod. and prod's own), and Go code
+      # names it as an email or DNS default: org-service's
+      # ORG_INTERNAL_EMAIL_DOMAINS failed this gate on it on 2026-12-11,
+      # communication-service's EMAIL_ESTATE_APEX and the ihq CLI's DNSZone
+      # carry it too. It is never a topic. Only the whole literal is excluded,
+      # because a shape rule would drop real topics: subdomains never reach
+      # this point (the pattern starts at the opening quote, so
+      # "dev.inboxxhq.com" is not matched), while topics do start with labels
+      # that look like TLDs (inboxxhq.dev.<service>.outbox.cdc,
+      # inboxxhq.org.events) or end in one (inboxxhq.events), and
+      # "inboxxhq.com.<anything>" stays a topic. Another registered domain is
+      # added here by name. scripts/test_event_topic_literals.py pins both
+      # directions against today's topics.
+      local company_dns_names='inboxxhq.com' # newline-separated, whole literals
+      local found_literals found_topics set_aside off_topics topic
+      found_literals="$(grep_go -oE '"inboxxhq\.[a-z0-9_.]+"' | sed -E 's/^[^:]+:[0-9]+:"//; s/"$//' | sort -u)"
+      found_topics="$(grep -vxF "${company_dns_names}" <<< "${found_literals}" || true)"
+      set_aside="$(grep -xF "${company_dns_names}" <<< "${found_literals}" || true)"
+      if [[ -n "${set_aside}" ]]; then
+        log "not topics (the company's DNS name, matched whole): $(paste -sd' ' <<< "${set_aside}")"
+      fi
       IFS=',' read -ra allowed <<< "${ALLOWED_TOPICS_RAW},inboxxhq.events"
       off_topics=""
       while IFS= read -r topic; do

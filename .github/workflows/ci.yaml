@@ -180,6 +180,27 @@ jobs:
       - name: A vendored checker checkout must not be mistaken for the caller's image
         run: python3 scripts/check-base-image-registry.py --root scripts/testdata/base-image-registry/vendored
 
+  # ── event topic literals (scripts/event-compliance.sh, DK and Hybrid roles) ─────────────────
+  # The gate reads every Go literal starting "inboxxhq." as a Kafka topic, so the company's DNS
+  # name failed org-service on 2026-12-11. The script sets that one literal aside, matched whole.
+  # Both directions are pinned: the domain passes, and every topic in use today, plus the
+  # near-misses a looser rule would drop, still fails when undeclared.
+  event-topic-literals:
+    name: Event-handling compliance - topic literal precision and recall
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: The DNS name is not a topic, and every topic in use still fails undeclared
+        run: python3 scripts/test_event_topic_literals.py
+
   # ── base-image build contexts (frontend-image-ci.yaml's hosted-runner redirect) ─────────────
   # On a GitHub-hosted runner frontend-image-ci.yaml takes each public.ecr.aws/docker/library base
   # image from docker.io instead, through BuildKit named contexts that
@@ -330,6 +351,13 @@ jobs:
       - name: No workflow cancels a run on main
         run: python3 scripts/test_concurrency_policy.py
 
+      # Two runs of one service can finish out of order, and the dev pin used to take whichever
+      # finished last (org-bff, 2026-12-01: a rerun of an older run dropped a newer commit from
+      # dev). The guard against a real infra layout and a fake compare API, and its wiring into
+      # deploy-reusable.yaml's push retry loop.
+      - name: The dev pin never moves to an older commit, and its wiring
+        run: python3 scripts/test_dev_pin_order.py
+
   # ── container tests (scripts/docker-test-packages.sh) ───────────────────────────────────────
   # Build and test runs on pools without Docker and sends the packages whose tests start
   # containers to the hosted docker-tests job. Both directions of a mistake are expensive: a
@@ -447,6 +475,13 @@ jobs:
       # matching and another over-matched, which is how a gate rots into a rubber stamp.
       - name: Fixtures pin both detection and the false-positive rate
         run: python3 scripts/test_schema_lint.py
+
+      # A fold (one NNNNNN_baseline file that names the migrations it replaces) passes three
+      # gates that refuse every other edit of history: immutability, this lint and the
+      # migration layout. The test pins what each still refuses. Whether a fold builds the
+      # same database is proven against Postgres in the repository that has the fold.
+      - name: The fold of a migration chain, and nothing like it, passes the gates
+        run: python3 scripts/test_fold_migrations.py
 
       # A checker that stops matching must not read as a pass. The violating fixture is
       # known dirty, so a zero exit here means a detector broke, and the specific
@@ -1016,6 +1051,11 @@ jobs:
       # is pinned to the head it read, which GitHub refusals are notices and which fail the run.
       - name: keep-prs-fresh (which PRs are updated, and how)
         run: python3 scripts/test_keep_prs_fresh.py
+
+      # Which people's PRs merge themselves when green, that infra is never among them, and that a
+      # repository whose main requires no check is refused rather than merged before its CI.
+      - name: auto-merge (which PRs merge themselves, and where)
+        run: python3 scripts/test_auto_merge.py
 
       # The composite action is what the workflows actually call, so an output added to the script
       # but not surfaced by the action resolves to an empty string at runtime - and an empty

@@ -36,6 +36,12 @@ name: Cascade reconcile (reusable)
 # coalesced: they are planned and opened on every run, as before. A dispatch with `flush` opens
 # every pending batch now.
 
+# AUTO-MERGE. Called with `auto_merge_only`, it bumps nothing and instead turns on auto-merge for
+# people's pull requests in the repositories controls/auto-merge.yaml lists, so a green CI merges
+# them and dev and staging follow (scripts/auto_merge.py). It is a job of this file because it is
+# the write bump-module-pin already makes from here (`gh pr merge --auto` on a consumer's PR), with
+# the same bot, to a subset of the same repositories.
+
 on:
   workflow_call:
     inputs:
@@ -84,16 +90,85 @@ on:
         required: false
         type: boolean
         default: false
+      auto_merge_only:
+        description: "Bump nothing: only set people's PRs to merge when green (controls/auto-merge.yaml). `only` then takes repository names."
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
+# A group of its own for auto_merge_only: it takes seconds and runs every few minutes, and would
+# otherwise queue behind bump jobs that run for an hour.
 concurrency:
-  group: cascade-reconcile
+  group: ${{ inputs.auto_merge_only && 'auto-merge-green-prs' || 'cascade-reconcile' }}
   cancel-in-progress: false
 
 jobs:
+  auto-merge:
+    name: Set green pull requests to merge (${{ matrix.owner }})
+    if: ${{ inputs.auto_merge_only }}
+    strategy:
+      fail-fast: false
+      matrix:
+        owner: [InboxxHQ-CoderAxis, CoderAxis] # the groups in controls/auto-merge.yaml
+    runs-on: inboxxhq-ci
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the policy and script
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .auto-merge-central
+          sparse-checkout: |
+            scripts
+            controls
+
+      - name: Read which repositories merge by themselves
+        id: policy
+        env:
+          ONLY: ${{ inputs.only }}
+          OWNER: ${{ matrix.owner }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --upgrade PyYAML
+          repos="$(python3 .auto-merge-central/scripts/auto_merge.py \
+            --policy .auto-merge-central/controls/auto-merge.yaml --owner "${OWNER}" \
+            --only "${ONLY}" --list-repositories)"
+          echo "repositories=${repos}" >> "${GITHUB_OUTPUT}"
+
+      # Skipped when `only` names none of this owner's: an empty list would mint a token for
+      # every repository the bot is installed on.
+      - name: Mint a release-bot token for those repositories
+        id: bottoken
+        if: steps.policy.outputs.repositories != ''
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: publish
+          owner: ${{ matrix.owner }}
+          repositories: ${{ steps.policy.outputs.repositories }}
+
+      - name: Turn on auto-merge
+        if: steps.policy.outputs.repositories != ''
+        env:
+          OWNER: ${{ matrix.owner }}
+          GH_TOKEN: ${{ steps.bottoken.outputs.token }}
+          ONLY: ${{ inputs.only }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "${DRY_RUN}" == "true" ]]; then args=(--dry-run); fi
+          python3 .auto-merge-central/scripts/auto_merge.py \
+            --policy .auto-merge-central/controls/auto-merge.yaml --owner "${OWNER}" --only "${ONLY}" "${args[@]}"
+
   plan:
     name: Plan - who is behind
+    if: ${{ !inputs.auto_merge_only }}
     runs-on: inboxxhq-ci
     timeout-minutes: 45
     permissions:
@@ -298,7 +373,7 @@ jobs:
   report:
     name: Report
     needs: [plan, bump, frontends]
-    if: always()
+    if: ${{ always() && !inputs.auto_merge_only }}
     runs-on: inboxxhq-ci
     timeout-minutes: 15
     steps:
