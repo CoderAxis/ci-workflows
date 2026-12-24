@@ -9,10 +9,16 @@
 # editing ~40 service repos (mirrors scripts/schema-compat.sh and
 # scripts/check-seed-contract.py).
 #
-# Policy SSOT: services/ENTERPRISE_NOTIFICATION_PATTERN.md §7 (per-family
-# ownership matrix + mechanical decision rule) and §8 (anti-patterns). This
-# script is the EXECUTABLE form of that policy — read it for the full
-# rationale. Summary of the mechanical rule this script enforces:
+# Policy SSOT, all in coderaxis/core-docs:
+#   standards/events/event-standards.md        "Publication Rules" (outbox only)
+#   standards/messaging/messaging-standards.md "Transactional Outbox", "Topic Naming"
+#   architecture/messaging/OUTBOX_PATTERN.md   why the outbox is shaped as it is
+#   catalog/schema/service.schema.json         `messaging.role` / `messaging.allowedTopics`,
+#                                              the role vocabulary and its exceptions
+# This script is the EXECUTABLE form of that policy — read those for the full
+# rationale. The role is derived from the catalog by
+# scripts/resolve_service_identity.py (resolve_role); the mechanical rule this
+# script enforces for each role:
 #
 #   Has the service its own Postgres (a *-core-postgres dependency)?
 #     Yes -> role P (or H, the notification hub): MUST publish domain events
@@ -34,10 +40,11 @@
 #
 # Contract with the workflow (all via environment):
 #   ROLE            (required) one of: P | H | DK | Hybrid | E | Bridge
-#                   (matches services/ENTERPRISE_NOTIFICATION_PATTERN.md §7's
-#                   "Role" column for this repo's family. Declared per-repo by
-#                   the thin caller — reviewable in that repo's own workflow
-#                   YAML, exactly like schema-compatibility.yaml's `table:`).
+#                   (the `messaging.role` vocabulary of core-docs
+#                   catalog/schema/service.schema.json. service-ci.yaml passes
+#                   the role resolve_service_identity.py derives from the
+#                   catalog; a thin caller of event-handling-compliance.yaml
+#                   declares it in its own workflow YAML).
 #   ALLOWED_TOPICS  (required when ROLE is DK or Hybrid; comma-separated) the
 #                   ONLY Kafka topic string literals this repo's direct
 #                   producer(s) may publish to, e.g. "inboxxhq.chat.messages".
@@ -97,7 +104,7 @@ SHARED_OUTBOX_IMPORT='platform-shared-go/outbox'
 # either doesn't own outbox writes yet, or writes exclusively through the
 # shared publisher's own generic INSERT with no per-repo sqlc query — nothing
 # to check either way). This is the enforcement for
-# ENTERPRISE_NOTIFICATION_PATTERN.md §3 ("Canonical Go publisher") — the
+# core-docs standards/events/event-standards.md "Publication Rules" — the
 # shared library centrally handles table-name validation, payload marshaling,
 # correlation/causation-id capture, and the idempotent
 # INSERT ... ON CONFLICT (event_id) DO NOTHING; a local reimplementation loses
@@ -116,7 +123,7 @@ check_outbox_write_path() {
     log "outbox write-path references the canonical shared library — OK"
     return
   fi
-  fail "this repo constructs/inserts an outbox row via a hand-rolled call site, but never references the canonical github.com/coderaxis/platform-shared-go/outbox package anywhere. Outbox writes must go through outbox.NewPublisher (directly, or via a thin per-family adapter that itself imports/wraps it) — never a full local reimplementation of provenance/marshaling/idempotency (ENTERPRISE_NOTIFICATION_PATTERN.md §3, §7 'Outbox publisher' row; anti-pattern #7). Found:"
+  fail "this repo constructs/inserts an outbox row via a hand-rolled call site, but never references the canonical github.com/coderaxis/platform-shared-go/outbox package anywhere. Outbox writes must go through outbox.NewPublisher (directly, or via a thin per-family adapter that itself imports/wraps it) — never a full local reimplementation of provenance/marshaling/idempotency (core-docs standards/events/event-standards.md 'Publication Rules'; architecture/messaging/OUTBOX_PATTERN.md). Found:"
   echo "${hits}" | sed 's/^/    /'
 }
 
@@ -129,7 +136,7 @@ check_producer_compliance() {
   case "${ROLE}" in
     P|H)
       if [[ -n "${hits}" ]]; then
-        fail "role=${ROLE} services must publish domain events EXCLUSIVELY via the transactional outbox (github.com/coderaxis/platform-shared-go/outbox) + Debezium CDC — no direct Kafka producer is allowed (ENTERPRISE_NOTIFICATION_PATTERN.md §8 anti-pattern #1). Found direct producer construction:"
+        fail "role=${ROLE} services must publish domain events EXCLUSIVELY via the transactional outbox (github.com/coderaxis/platform-shared-go/outbox) + Debezium CDC — no direct Kafka producer is allowed (core-docs standards/messaging/messaging-standards.md 'Transactional Outbox'; standards/events/event-standards.md 'Publication Rules'). Found direct producer construction:"
         echo "${hits}" | sed 's/^/    /'
       else
         log "role=${ROLE}: no direct producer found — OK"
@@ -146,17 +153,18 @@ check_producer_compliance() {
       # struct/constants (platform-shared-go/messaging/kafka) instead of an
       # ad-hoc local envelope is real, but separate, hardening — a
       # value-preserving refactor with zero dual-produce/dual-consume risk
-      # (ENTERPRISE_NOTIFICATION_PATTERN.md anti-pattern #4/#6/#9). The HARD
+      # (core-docs standards/messaging/messaging-standards.md "Topic Naming":
+      # every topic is registered before use). The HARD
       # gate below (topic allowlist) is what actually catches an undocumented
       # or drifted topic — that's the real architectural risk this check
       # exists to prevent.
       if ! grep_go -F "${CANONICAL_ENVELOPE_IMPORT}" | grep -q .; then
-        echo "::warning::role=${ROLE} direct-Kafka producer(s) found, but this repo never references the canonical github.com/coderaxis/platform-shared-go/messaging/kafka envelope/topics package (ENTERPRISE_NOTIFICATION_PATTERN.md anti-pattern #4/#6/#9 — hardcoding topic/envelope shape instead of the shared registry). ADVISORY ONLY — not build-blocking today. Recommend migrating:"
+        echo "::warning::role=${ROLE} direct-Kafka producer(s) found, but this repo never references the canonical github.com/coderaxis/platform-shared-go/messaging/kafka envelope/topics package (core-docs standards/messaging/messaging-standards.md 'Topic Naming' — hardcoding topic/envelope shape instead of the shared registry). ADVISORY ONLY — not build-blocking today. Recommend migrating:"
         echo "${hits}" | sed 's/^/    /'
       fi
 
       if [[ -z "${ALLOWED_TOPICS_RAW}" ]]; then
-        fail "role=${ROLE} requires ALLOWED_TOPICS to be set (the exact topic string(s) this repo's direct producer(s) may publish to, per ENTERPRISE_NOTIFICATION_PATTERN.md §7)."
+        fail "role=${ROLE} requires ALLOWED_TOPICS to be set (the exact topic string(s) this repo's direct producer(s) may publish to; messaging.allowedTopics in core-docs catalog/schema/service.schema.json)."
         return
       fi
 

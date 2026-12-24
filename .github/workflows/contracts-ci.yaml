@@ -231,7 +231,7 @@ jobs:
       # The registry lives in InboxxHQ-CoderAxis rather than coderaxis, so the token is minted
       # against that account's installation. Both owners are listed in the read role's `sub`
       # allowlist, so the cross-account read is expected rather than exceptional.
-      - name: Mint inboxxhq registry read token
+      - name: Mint registry read token
         id: ihqtok
         uses: coderaxis/ci-workflows/ci-app-token@v1
         with:

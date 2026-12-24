@@ -83,7 +83,7 @@ outputs:
     description: "Minimum coverage percent, derived from tier."
     value: ${{ steps.resolve.outputs.coverage_threshold }}
   role:
-    description: "Messaging role per ENTERPRISE_NOTIFICATION_PATTERN §7, derived not declared."
+    description: "Messaging role (messaging.role in the core-docs catalog schema), derived not declared."
     value: ${{ steps.resolve.outputs.role }}
   allowed_topics:
     description: >-
