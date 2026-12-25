@@ -129,8 +129,116 @@ def main() -> int:
     expect(reqs == {"github.com/coderaxis/mixed": "v0.2.0", "github.com/coderaxis/single": "v0.3.1"},
            "both require forms, case-insensitive owner, own module and non-platform modules excluded")
 
+    refresh_tests(svc)
+    workflow_tests()
+
     print(f"\n{'FAILED' if FAILS else 'passed'}: {FAILS} failure(s)")
     return 1 if FAILS else 0
+
+
+class FailingTags(StubApi):
+    def get(self, owner, path, raw=False):
+        if "/git/matching-refs/tags/" in path and "/auth-core/" in path:
+            raise RuntimeError("HTTP 502")
+        return super().get(owner, path, raw)
+
+
+def refresh_tests(svc: dict) -> None:
+    print("\ncascade reconcile: a row is written at the newest release, never below the go.mod")
+    expect(svc.get("sources") == {"github.com/coderaxis/contracts-go": "coderaxis/contracts-go",
+                                  "github.com/coderaxis/org-core": "coderaxis/org-core"},
+           f"a planned row says where each module's newest release is read again: {svc.get('sources')}")
+
+    # 2026-12-25, inboxxhq-auth-service: planned at 07:38Z (auth-core's newest then: v0.36.1),
+    # written at 08:23Z after the service had merged v0.37.0 and v0.38.0.
+    pc, psg, ac = ("github.com/coderaxis/platform-contracts-go", "github.com/coderaxis/platform-shared-go",
+                   "github.com/coderaxis/auth-core")
+    row = {"repository": "InboxxHQ-CoderAxis/inboxxhq-auth-service", "name": "inboxxhq-auth-service",
+           "lane": "batch", "module": pc, "version": "v0.266.0", "short": "platform-contracts-go",
+           "companions": f"{psg}@v1.95.0 {ac}@v0.36.1", "note": "n", "requires": [pc, psg, ac],
+           "sources": {pc: "CoderAxis/platform-contracts-go", psg: "CoderAxis/platform-shared-go",
+                       ac: "CoderAxis/auth-core"}}
+    gomod = (f"module github.com/InboxxHQ-CoderAxis/inboxxhq-auth-service\n\nrequire (\n"
+             f"\t{ac} v0.38.0\n\t{pc} v0.265.0\n\t{psg} v1.92.0\n)\n")
+    tags = {"platform-contracts-go": ["v0.265.0", "v0.266.0", "v0.267.0"],
+            "platform-shared-go": ["v1.92.0", "v1.95.0"],
+            "auth-core": ["v0.36.1", "v0.37.0", "v0.38.0", "v0.38.1"]}
+    out, log = cr.refresh(row, gomod, StubApi({}, tags, {}))
+    expect(out is not None and out["module"] == pc and out["version"] == "v0.267.0",
+           f"the primary moves to the release made after the plan: {out and (out['module'], out['version'])}")
+    expect(out is not None and out["companions"] == f"{psg}@v1.95.0 {ac}@v0.38.1",
+           f"#376 replayed: auth-core goes to its newest, v0.38.1, not the planned v0.36.1: {out and out['companions']}")
+    expect(any("v0.38.1" in ln and "v0.36.1" in ln for ln in log), f"...and the log says why: {log}")
+
+    out, log = cr.refresh(row, gomod.replace("v0.38.0", "v0.38.1"), StubApi({}, tags, {}))
+    expect(out is not None and out["companions"] == f"{psg}@v1.95.0"
+           and any(ln.startswith("::notice::dropped auth-core") for ln in log),
+           f"a module the consumer already has at its newest is dropped: {out and out['companions']} {log}")
+
+    cur = gomod.replace("v0.265.0", "v0.267.0").replace("v0.38.0", "v0.38.1")
+    out, _ = cr.refresh(row, cur, StubApi({}, tags, {}))
+    expect(out is not None and (out["module"], out["version"], out["short"], out["companions"])
+           == (psg, "v1.95.0", "platform-shared-go", ""),
+           f"the primary dropped, the first module left is the primary: {out}")
+    expect(out is not None and out["sources"] == {psg: "CoderAxis/platform-shared-go"}
+           and out["moves"] == ["platform-shared-go v1.92.0 -> v1.95.0"], f"...and carries only itself: {out}")
+
+    out, log = cr.refresh(row, cur.replace("v1.92.0", "v1.95.0"), StubApi({}, tags, {}))
+    expect(out is None and any("nothing to open" in ln for ln in log), "every module current: nothing to open")
+
+    out, log = cr.refresh(row, gomod, FailingTags({}, tags, {}))
+    expect(out is not None and f"{ac}@" not in out["companions"]
+           and any(ln.startswith("::warning::cannot read the newest release of " + ac) for ln in log),
+           f"a tag read that fails keeps the planned version, and the go.mod still drops it: {out and out['companions']}")
+    out, _ = cr.refresh(row, gomod, None)
+    expect(out is not None and out["version"] == "v0.266.0" and f"{ac}@" not in out["companions"],
+           "no API at all: planned versions, still never at or below the go.mod")
+
+    out, log = cr.refresh(row, gomod.replace(f"\t{psg} v1.92.0\n", ""), StubApi({}, tags, {}))
+    expect(out is not None and psg not in out["companions"]
+           and any("no longer requires it directly" in ln for ln in log),
+           f"a module the consumer no longer requires directly is not added back: {out and out['companions']}")
+
+    vuln = {"repository": "x/y", "name": "y", "module": "golang.org/x/net", "version": "v0.38.0",
+            "short": "net", "companions": "go@1.25.3"}
+    out, log = cr.refresh(vuln, "module x\n\ngo 1.24\n", StubApi({}, tags, {}))
+    expect(out == vuln and not log, "a vulnerability fix (no sources) is written exactly as planned")
+
+    import json
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        gm = Path(d) / "go.mod"
+        gm.write_text(gomod)
+        r = subprocess.run([sys.executable, str(Path(cr.__file__)), "refresh", "--row", json.dumps(row),
+                            "--gomod", str(gm)], capture_output=True, text=True)
+        expect(r.returncode == 0 and r.stdout.splitlines() == [
+            "skip=false", f"module={pc}", "version=v0.266.0", "short=platform-contracts-go",
+            f"companions={psg}@v1.95.0"], f"the CLI prints the step outputs: {r.stdout!r} {r.stderr[-200:]!r}")
+        gm.write_text(cur.replace("v1.92.0", "v1.95.0").replace("v0.267.0", "v0.266.0"))
+        r = subprocess.run([sys.executable, str(Path(cr.__file__)), "refresh", "--row", json.dumps(row),
+                            "--gomod", str(gm)], capture_output=True, text=True)
+        expect(r.returncode == 0 and r.stdout == "skip=true\n", f"...and skip=true when nothing is left: {r.stdout!r}")
+
+
+def workflow_tests() -> None:
+    import yaml
+    print("\ncascade reconcile workflow: the bump job writes the refreshed row")
+    wf = yaml.safe_load((Path(cr.__file__).resolve().parent.parent / ".github/workflows/cascade-reconcile.yaml")
+                        .read_text())
+    steps = wf["jobs"]["bump"]["steps"]
+    names = [st.get("name") for st in steps]
+    fresh = next(st for st in steps if st.get("id") == "fresh")
+    bump = next(st for st in steps if str(st.get("uses", "")).startswith("coderaxis/ci-workflows/bump-module-pin@"))
+    expect(names.index("Check out the consumer") < names.index(fresh["name"]) < names.index(bump["name"]),
+           "the row is refreshed after the consumer is checked out and before the bump")
+    expect("cascade_reconcile.py refresh" in fresh["run"] and "--gomod consumer/go.mod" in fresh["run"]
+           and fresh["env"].get("ROW") == "${{ toJSON(matrix) }}", "...from the matrix row and that go.mod")
+    expect(all(bump["with"].get(k) == f"${{{{ steps.fresh.outputs.{k} }}}}" for k in ("module", "version", "short", "companions")),
+           f"the bump writes the refreshed moves, not the planned ones: {bump['with']}")
+    expect(bump.get("if") == "steps.fresh.outputs.skip != 'true'", "a row with nothing left opens nothing")
+    expect(wf["jobs"]["bump"]["permissions"] == {"contents": "read", "id-token": "write"},
+           "the bump job's permissions are unchanged")
 
 
 if __name__ == "__main__":

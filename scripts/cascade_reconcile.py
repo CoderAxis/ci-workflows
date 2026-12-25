@@ -43,6 +43,20 @@ counts, so a batch stuck red or in conflict is rebuilt on current main once per 
 
 Release times that cannot be read never hold a consumer back: an unknown age is treated as due.
 
+WRITTEN AT THE NEWEST RELEASE, NOT THE PLANNED ONE (`refresh`). The plan reads every module's
+newest tag once, at its start, and the bump jobs run after it, `max_parallel` at a time, so a row
+can be written most of an hour after it was planned. On 2026-12-25 inboxxhq-auth-service's batch
+was planned at 07:38Z, when auth-core's newest release was v0.36.1, and written at 08:23Z, after
+the service had merged auth-core v0.37.0 and v0.38.0: the PR moved auth-core v0.38.0 -> v0.36.1.
+So each bump job re-plans its own row just before it writes (`cascade_reconcile.py refresh`): it
+reads each module's newest tag again and the go.mod it has just checked out, moves every module to
+its newest release, and drops a module the consumer already has at or past that (or no longer
+requires directly). A row with nothing left opens nothing. Every row the planner makes carries
+`sources` (module path -> owner/repo) for this; a row without it, a vulnerability fix moving to
+the lowest fixed release on purpose, is written as planned. A newest tag that cannot be read keeps
+the planned version. bump-module-pin's guard then refuses any move at or below the go.mod, for
+every caller, so even a refresh that could not read anything never writes a lower version.
+
 Inputs: --graph (artifact-graph.generated.json), --tokens (JSON {owner: token}, read scope),
 --policy (controls/release-cascade.yaml; without it every consumer is due at once, the cascade as
 it was before coalescing). Writes to --out: bumps.json (matrix rows), frontends.json, summary.md.
@@ -244,6 +258,8 @@ def plan(graph: dict, api: Api, only: set[str], policy: rcp.Policy | None = None
             "requires": sorted(requires),
             "moves": [f"{m['short']} {p} -> {m['latest']}" for _, m, p in moves],
             "note": note,
+            # Where each module's newest release is read again when the row is written (refresh).
+            "sources": {m["path"]: f"{m['ref'][0]}/{m['ref'][1]}" for _, m, _ in moves},
         }
 
     bumps, drift, skipped, frontends, held, inflight_skipped = [], [], [], [], [], []
@@ -357,6 +373,84 @@ def plan(graph: dict, api: Api, only: set[str], policy: rcp.Policy | None = None
             "inflight": inflight_skipped, "window_hours": policy.window_hours}
 
 
+def refresh(row: dict, gomod: str, api: Api | None) -> tuple[dict | None, list[str]]:
+    """Re-plan one bump row at the moment it is written: (the row to write or None, log lines).
+
+    Every planned module moves to its newest release as of now (never below the planned version),
+    and a module the consumer's go.mod already has at or past that, or no longer requires directly,
+    is dropped. The first module left is the primary; the rest stay in their planned order. A row
+    without `sources` (a vulnerability fix) is returned unchanged.
+    """
+    sources = row.get("sources") or {}
+    if not sources:
+        return row, []
+    pins = direct_requires(gomod)
+    planned = [(row["module"], row["version"])]
+    planned += [tuple(c.rsplit("@", 1)) for c in (row.get("companions") or "").split()]
+    kept, log = [], []
+    for path, version in planned:
+        target, short = version, path.rsplit("/", 1)[-1].lower()
+        src = sources.get(path, "")
+        owner, _, repo = src.partition("/")
+        newest = None
+        if api is not None and owner and repo:
+            try:
+                newest = latest_tag(api, owner, repo)
+            except Exception as e:  # noqa: BLE001 - a read failure keeps the plan; the guard still holds
+                log.append(f"::warning::cannot read the newest release of {path} ({e}); "
+                           f"keeping the planned {version}")
+        nk, vk = semver_key(newest or ""), semver_key(version)
+        if nk is not None and (vk is None or nk > vk):
+            log.append(f"::notice::{short}: {newest}, released after the plan chose {version}")
+            target = newest
+        have = pins.get(path.lower())
+        if have is None:
+            log.append(f"::notice::dropped {short}: the consumer no longer requires it directly")
+            continue
+        hk, tk = semver_key(have), semver_key(target)
+        if hk is not None and tk is not None and hk >= tk:
+            log.append(f"::notice::dropped {short}: the consumer already has {have} "
+                       f"(planned {version}, newest {target})")
+            continue
+        kept.append((path, target, have, short))
+    if not kept:
+        log.append("::notice::every module of this row is already current; nothing to open")
+        return None, log
+    (path, target, _, short), rest = kept[0], kept[1:]
+    out = dict(row, module=path, version=target, short=short,
+               companions=" ".join(f"{p}@{v}" for p, v, _, _ in rest),
+               moves=[f"{s} {h} -> {v}" for _, v, h, s in kept],
+               sources={p: sources[p] for p, _, _, _ in kept if p in sources})
+    return out, log
+
+
+def refresh_main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="cascade_reconcile.py refresh",
+                                 description="Re-plan one bump row just before it is written.")
+    ap.add_argument("--row", required=True, help="the matrix row, as JSON")
+    ap.add_argument("--gomod", type=Path, required=True, help="the consumer's go.mod, as checked out")
+    ap.add_argument("--tokens", type=Path, default=None, help="JSON {owner: token}, read scope")
+    args = ap.parse_args(argv)
+    row = json.loads(args.row)
+    api = None
+    try:
+        api = Api(json.loads(args.tokens.read_text())) if args.tokens else None
+    except (OSError, ValueError) as e:
+        print(f"::warning::cannot read the tokens file ({e}); every module keeps its planned version",
+              file=sys.stderr)
+    gomod = args.gomod.read_text(encoding="utf-8") if args.gomod.is_file() else ""
+    out, log = refresh(row, gomod, api)
+    for line in log:
+        print(line, file=sys.stderr)
+    if out is None:
+        print("skip=true")
+        return 0
+    print("skip=false")
+    for k in ("module", "version", "short", "companions"):
+        print(f"{k}={out.get(k) or ''}")
+    return 0
+
+
 def summary(result: dict) -> str:
     held = result.get("held") or []
     lanes = [b.get("lane", "") for b in result["bumps"]]
@@ -434,4 +528,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(refresh_main(sys.argv[2:]) if sys.argv[1:2] == ["refresh"] else main())
