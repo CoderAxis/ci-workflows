@@ -55,9 +55,11 @@ inputs:
       -postgres adapter often only build together (the adapter implements the core's ports), so
       moving one alone fails the gates below for a reason that is not a defect. The cascade
       reconciler passes every other module of a consumer's coalesced batch here (see
-      controls/release-cascade.yaml); the release fan-out leaves it empty. The guard, branch and
-      title still name `module` (the title adds "and N more"); every companion is gated, listed
-      in the PR body and counted by the tier rule exactly like it.
+      controls/release-cascade.yaml); the release fan-out leaves it empty. The branch and title
+      name `module` (the title adds "and N more"); every companion is gated, listed in the PR
+      body and counted by the tier rule exactly like it. The downgrade guard reads every move:
+      one the target already pins at or past its version is dropped from the change, and when
+      that is `module`, the first move left names the branch and the title instead.
     required: false
     default: ""
   note:
@@ -70,7 +72,7 @@ inputs:
 
 outputs:
   skipped:
-    description: "true when the pin was already at or ahead of this version, or an open bump PR already moves a module of this change past it."
+    description: "true when every module of this change was already at or past its version, or an open bump PR already moves a module of this change past it."
     value: ${{ steps.guard.outputs.skip == 'true' || steps.supersede.outputs.skip == 'true' }}
   pull-request-number:
     description: "Number of the pull request opened, empty when nothing changed."
@@ -90,61 +92,29 @@ runs:
         SHORT: ${{ inputs.short }}
         GH_TOKEN: ${{ inputs.token }}
         TARGET: ${{ inputs.target-repository }}
-        NEW_BRANCH: chore/bump-${{ inputs.short }}-${{ inputs.version }}
         SUPERSEDE: ${{ github.action_path }}/supersede.py
+        MOVES_PY: ${{ github.action_path }}/moves.py
       run: |
         set -euo pipefail
-        pin_of() {
-          awk -v m="$1" '
-            $1 == "require" && $2 == "(" { inb = 1; next }
-            inb && $1 == ")" { inb = 0; next }
-            inb && $1 == m { print $2; exit }
-            $1 == "require" && $2 == m { print $3; exit }
-          ' go.mod || true
-        }
-        # Bumps can arrive out of order, and a release can be re-run deliberately. Without this,
-        # a late bump for an older tag would open a PR that DOWNGRADES the pin.
-        current="$(pin_of "${MODULE}")"
-        echo "current=${current}" >> "${GITHUB_OUTPUT}"
-        echo "skip=false" >> "${GITHUB_OUTPUT}"
-        # "module from to" per line, primary first: the tier rule and the PR body read every move,
-        # not only the one the branch is named after.
-        {
-          echo "moves<<MOVES_EOF"
-          echo "${MODULE} ${current:-none} ${VERSION}"
-          for c in ${COMPANIONS}; do
-            cpin="$(pin_of "${c%@*}")"
-            echo "${c%@*} ${cpin:-none} ${c##*@}"
-          done
-          echo "MOVES_EOF"
-        } >> "${GITHUB_OUTPUT}"
-        # A coalesced batch is named after its most upstream module, so the title says how many
-        # more it carries; the body lists every one. The title still starts "chore(deps): bump
-        # <short> to <version>", which is what anything matching bump commits reads.
-        read -r -a extra_mods <<<"${COMPANIONS}"
-        if (( ${#extra_mods[@]} > 0 )); then
-          echo "title_suffix= and ${#extra_mods[@]} more" >> "${GITHUB_OUTPUT}"
-        else
-          echo "title_suffix=" >> "${GITHUB_OUTPUT}"
-        fi
-
-        if [[ -z "${current}" ]]; then
-          echo "::notice::${MODULE} is not yet a direct requirement; proceeding to add it"
-        elif [[ "${current}" == "${VERSION}" ]]; then
-          echo "skip=true" >> "${GITHUB_OUTPUT}"
-          echo "::notice::already at ${VERSION}; nothing to do"
+        # A bump NEVER writes a version lower than or equal to what the go.mod already has, for
+        # the primary and for every companion alike: such a move is dropped (moves.py). Bumps
+        # arrive out of order, a release can be re-run, and the cascade reconcile writes a batch
+        # it planned earlier. This guard used to check the primary alone, and on 2026-12-25 a
+        # batch planned at auth-core v0.36.1 and written after the consumer had merged v0.38.0
+        # opened a PR that downgraded it. When the primary is dropped the first move left names
+        # the branch and the title; when every move is dropped there is nothing to do.
+        moves=(--move "${MODULE}=${VERSION}")
+        for c in ${COMPANIONS}; do moves+=(--move "${c%@*}=${c##*@}"); done
+        plan="$(python3 "${MOVES_PY}" plan --gomod go.mod --short "${SHORT}" "${moves[@]}")"
+        # module/version/short/companions are what every later step writes; "moves" (`module
+        # from to` per line, primary first) is what the tier rule and the PR body read.
+        printf '%s\n' "${plan}" >> "${GITHUB_OUTPUT}"
+        if grep -qx 'skip=true' <<<"${plan}"; then
           exit 0
-        else
-          semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
-          if [[ "${current}" =~ ${semver} ]]; then
-            newest="$(printf '%s\n%s\n' "${current#v}" "${VERSION#v}" | sort -V | tail -1)"
-            if [[ "${newest}" == "${current#v}" ]]; then
-              echo "skip=true" >> "${GITHUB_OUTPUT}"
-              echo "::notice::${current} is already newer than ${VERSION}; refusing to downgrade"
-              exit 0
-            fi
-          fi
         fi
+        out() { sed -n "s/^$1=//p" <<<"${plan}" | head -n 1; }
+        NEW_BRANCH="chore/bump-$(out short)-$(out version)"
+        read -r -a kept <<<"$(out supersede)"
 
         # The pin on main is not the only thing this bump can be behind: an OPEN bump PR may
         # already move a module of this change further (a release fan-out and the cascade
@@ -152,10 +122,10 @@ runs:
         # when it started). Opening this one anyway races it: whichever merges first leaves the
         # other in conflict, or, before supersede.py, closed the newer one outright. The newer PR
         # carries the module past this version, so this bump has nothing to add.
-        moves=(--move "${SHORT}=${VERSION}")
-        for c in ${COMPANIONS}; do m="${c%@*}"; moves+=(--move "${m##*/}=${c##*@}"); done
+        sup=()
+        for k in "${kept[@]}"; do sup+=(--move "${k}"); done
         newer="$(gh pr list --repo "${TARGET}" --state open --limit 500 --json number,headRefName \
-          | python3 "${SUPERSEDE}" --new-branch "${NEW_BRANCH}" "${moves[@]}" | grep '^newer ' || true)"
+          | python3 "${SUPERSEDE}" --new-branch "${NEW_BRANCH}" "${sup[@]}" | grep '^newer ' || true)"
         if [[ -n "${newer}" ]]; then
           echo "skip=true" >> "${GITHUB_OUTPUT}"
           while read -r _ pr short v; do
@@ -250,16 +220,23 @@ runs:
       env:
         GOPRIVATE: github.com/coderaxis/*,github.com/inboxxhq-coderaxis/*
         GONOSUMDB: github.com/coderaxis/*
-        MODULE: ${{ inputs.module }}
-        VERSION: ${{ inputs.version }}
-        COMPANIONS: ${{ inputs.companions }}
+        # The moves the guard kept: a module already at or past its version is not among them.
+        MODULE: ${{ steps.guard.outputs.module }}
+        VERSION: ${{ steps.guard.outputs.version }}
+        COMPANIONS: ${{ steps.guard.outputs.companions }}
+        MOVES_PY: ${{ github.action_path }}/moves.py
       run: |
         set -euo pipefail
+        before="$(mktemp)"
+        cp go.mod "${before}"
         # One `go get` for every move, so minimal version selection resolves them together: a
         # core and its adapter moved in two steps can fail the first for a reason the second fixes.
         # shellcheck disable=SC2086 # COMPANIONS is a whitespace-separated list by contract
         GOWORK=off go get "${MODULE}@${VERSION}" ${COMPANIONS}
         GOWORK=off go mod tidy
+        # The guard kept no downgrade; this proves none was written, whatever asked for it. A
+        # version lower than before fails here, which is the one failure that opens no PR.
+        python3 "${MOVES_PY}" verify --before "${before}" --after go.mod
 
     # The gates below (build, unit, contract, pin policy) are continue-on-error and collected by
     # the "Collect the gate results" step: a failure still opens the PR, with auto-merge withheld,
@@ -299,8 +276,8 @@ runs:
       env:
         GOPRIVATE: github.com/coderaxis/*,github.com/inboxxhq-coderaxis/*
         GONOSUMDB: github.com/coderaxis/*
-        MODULE: ${{ inputs.module }}
-        VERSION: ${{ inputs.version }}
+        MODULE: ${{ steps.guard.outputs.module }}
+        VERSION: ${{ steps.guard.outputs.version }}
       run: |
         set -euo pipefail
         # `openapi-contract:` exactly, so a Makefile carrying only `openapi-contract-check:` does
@@ -451,10 +428,10 @@ runs:
         # run's own token has no rights on the target repository at all.
         GH_TOKEN: ${{ inputs.token }}
         TARGET: ${{ inputs.target-repository }}
-        SHORT: ${{ inputs.short }}
-        VERSION: ${{ inputs.version }}
-        COMPANIONS: ${{ inputs.companions }}
-        NEW_BRANCH: chore/bump-${{ inputs.short }}-${{ inputs.version }}
+        SHORT: ${{ steps.guard.outputs.short }}
+        VERSION: ${{ steps.guard.outputs.version }}
+        COMPANIONS: ${{ steps.guard.outputs.companions }}
+        NEW_BRANCH: chore/bump-${{ steps.guard.outputs.short }}-${{ steps.guard.outputs.version }}
         SUPERSEDE: ${{ github.action_path }}/supersede.py
         GATES_FAILED: ${{ steps.gates.outputs.failed }}
       run: |
@@ -526,7 +503,7 @@ runs:
       with:
         token: ${{ inputs.token }}
         path: ${{ inputs.target-path }}
-        branch: chore/bump-${{ inputs.short }}-${{ inputs.version }}
+        branch: chore/bump-${{ steps.guard.outputs.short }}-${{ steps.guard.outputs.version }}
         base: ${{ inputs.base-branch }}
         delete-branch: true
         # Explicit, because the default commits every change in the workspace. A bump may only
@@ -536,16 +513,16 @@ runs:
         labels: |
           dependencies
           core-modules
-        title: "chore(deps): bump ${{ inputs.short }} to ${{ inputs.version }}${{ steps.guard.outputs.title_suffix }}"
-        commit-message: "chore(deps): bump ${{ inputs.short }} to ${{ inputs.version }}${{ steps.guard.outputs.title_suffix }}"
+        title: "chore(deps): bump ${{ steps.guard.outputs.short }} to ${{ steps.guard.outputs.version }}${{ steps.guard.outputs.title_suffix }}"
+        commit-message: "chore(deps): bump ${{ steps.guard.outputs.short }} to ${{ steps.guard.outputs.version }}${{ steps.guard.outputs.title_suffix }}"
         body: |
           Automated bump from the central release cascade.
 
           | Field | Value |
           | --- | --- |
-          | Module | `${{ inputs.module }}` |
+          | Module | `${{ steps.guard.outputs.module }}` |
           | From | `${{ steps.guard.outputs.current || 'not pinned' }}` |
-          | To | `${{ inputs.version }}` |
+          | To | `${{ steps.guard.outputs.version }}` |
           | Service | `${{ inputs.service }}` |
           | Repo kind | `${{ inputs.repo-kind }}` |
 

@@ -715,8 +715,10 @@ def test_coalescing_branch_prefix() -> None:
     batch = svc_rows(coalesce_plan(rel, 5.0)).get("batch", {})
     action = yaml_load(BUMP_ACTION)
     cpr = next(st for st in action["runs"]["steps"] if st.get("id") == "cpr")
-    branch = cpr["with"]["branch"].replace("${{ inputs.short }}", batch.get("short", "?")) \
-                                  .replace("${{ inputs.version }}", batch.get("version", "?"))
+    # The guard names the branch after the primary it keeps, which is the row's own primary
+    # whenever the consumer is behind on it.
+    branch = cpr["with"]["branch"].replace("${{ steps.guard.outputs.short }}", batch.get("short", "?")) \
+                                  .replace("${{ steps.guard.outputs.version }}", batch.get("version", "?"))
     check("a batch's branch is chore/bump-<most upstream module>-<its version>",
           branch, "chore/bump-platform-contracts-go-v0.12.0")
     moves = [(batch["short"], batch["version"])] + [

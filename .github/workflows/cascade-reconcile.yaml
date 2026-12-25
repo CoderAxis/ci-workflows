@@ -311,15 +311,56 @@ jobs:
           path: consumer
           fetch-depth: 0
 
+      # WRITTEN AT THE NEWEST RELEASE. The plan read every module's newest tag once, at its start,
+      # and this job may run most of an hour later (max_parallel at a time). On 2026-12-25
+      # inboxxhq-auth-service's batch was planned at auth-core v0.36.1 and written at 08:23Z, after
+      # the service had merged v0.38.0, and the PR downgraded it. So the row is planned again
+      # here, against the newest tags now and the go.mod just checked out: every module moves to
+      # its newest release, one the consumer already has is dropped, and a row with nothing left
+      # opens nothing (scripts/cascade_reconcile.py `refresh`). A vulnerability fix carries no
+      # `sources` and is written as planned. bump-module-pin's guard still refuses any move at or
+      # below the go.mod, so a refresh that could not read a tag never writes a lower version.
+      - name: Check out the planner
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .reconcile-central
+          sparse-checkout: |
+            scripts
+
+      - name: Mint read tokens for the modules' newest tags
+        id: read
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: read
+          owner: ${{ inputs.catalog_owner }}
+          extra-owners: ${{ inputs.consumer_owners }}
+
+      - name: Move every pin to its newest release as of now
+        id: fresh
+        env:
+          ROW: ${{ toJSON(matrix) }}
+          TOKENS_FILE: ${{ steps.read.outputs.tokens-file }}
+        run: |
+          set -euo pipefail
+          tokens=()
+          if [[ -n "${TOKENS_FILE}" ]]; then tokens=(--tokens "${TOKENS_FILE}"); fi
+          out="$(python3 .reconcile-central/scripts/cascade_reconcile.py refresh \
+            --row "${ROW}" --gomod consumer/go.mod "${tokens[@]}")"
+          echo "${out}"
+          echo "${out}" >> "${GITHUB_OUTPUT}"
+
       - name: Bump every lagging pin and open the PR
+        if: steps.fresh.outputs.skip != 'true'
         uses: coderaxis/ci-workflows/bump-module-pin@v1
         with:
           target-repository: ${{ matrix.repository }}
           target-path: consumer
-          module: ${{ matrix.module }}
-          version: ${{ matrix.version }}
-          short: ${{ matrix.short }}
-          companions: ${{ matrix.companions }}
+          module: ${{ steps.fresh.outputs.module }}
+          version: ${{ steps.fresh.outputs.version }}
+          short: ${{ steps.fresh.outputs.short }}
+          companions: ${{ steps.fresh.outputs.companions }}
           token: ${{ steps.bottoken.outputs.token }}
           service: ${{ matrix.service }}
           repo-kind: ${{ matrix.kind }}

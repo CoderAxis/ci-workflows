@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for bump-module-pin: the supersede rule (bump-module-pin/supersede.py and the guard and
+"""Tests for bump-module-pin: the downgrade guard (bump-module-pin/moves.py and the guard and bump
+steps that act on it), the supersede rule (bump-module-pin/supersede.py and the guard and
 supersede steps that act on it), where the bump is tested (the verify step reads the target's
 required checks), what a failed gate does (the PR still opens, auto-merge withheld, nothing older
 closed, the job red), and the auto-merge step, run as the action runs them (bash, a fake `gh`).
@@ -21,7 +22,9 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 ACTION = ROOT / "bump-module-pin" / "action.yaml"
 SUPERSEDE = ROOT / "bump-module-pin" / "supersede.py"
+MOVES = ROOT / "bump-module-pin" / "moves.py"
 sys.path.insert(0, str(SUPERSEDE.parent))
+import moves as mv  # noqa: E402
 import supersede as sp  # noqa: E402
 
 FAILS = 0
@@ -75,13 +78,18 @@ def step(step_id: str) -> dict:
 def run_step(step_id: str, *, pin: str, version: str, open_prs: list[dict],
              companions: str = "", short: str = "ai-core",
              module: str = "github.com/coderaxis/ai-core", gh_body: str | None = None,
-             extra: dict | None = None, outputs: dict | None = None) -> tuple[str, list[str], str]:
-    """Runs one action step's `run:` under bash; returns (last skip value, gh calls, stdout)."""
+             extra: dict | None = None, outputs: dict | None = None,
+             gomod: str | None = None) -> tuple[str, list[str], str]:
+    """Runs one action step's `run:` under bash; returns (last skip value, gh calls, stdout).
+
+    `gomod` replaces the default go.mod (`module` pinned at `pin`); `outputs` receives every
+    single-line output and, under "moves", the lines of the multi-line one."""
     s = step(step_id)
     env_keys = set(s.get("env", {}))
     with tempfile.TemporaryDirectory() as d:
         dp = Path(d)
-        (dp / "go.mod").write_text(f"module example.com/x\n\ngo 1.26\n\nrequire (\n\t{module} {pin}\n)\n")
+        (dp / "go.mod").write_text(gomod if gomod is not None else
+                                   f"module example.com/x\n\ngo 1.26\n\nrequire (\n\t{module} {pin}\n)\n")
         (dp / "prs.json").write_text(json.dumps(open_prs))
         (dp / "bin").mkdir()
         gh = dp / "bin" / "gh"
@@ -92,6 +100,7 @@ def run_step(step_id: str, *, pin: str, version: str, open_prs: list[dict],
             "MODULE": module, "VERSION": version, "COMPANIONS": companions, "SHORT": short,
             "GH_TOKEN": "x", "TARGET": "acme/consumer",
             "NEW_BRANCH": f"chore/bump-{short}-{version}", "SUPERSEDE": str(SUPERSEDE),
+            "MOVES_PY": str(MOVES),
             "GATES_FAILED": "", "BASE": "main",
             **(extra or {}),
         }
@@ -108,8 +117,12 @@ def run_step(step_id: str, *, pin: str, version: str, open_prs: list[dict],
         skips = [ln.split("=", 1)[1] for ln in (dp / "out").read_text().splitlines()
                  if ln.startswith("skip=")]
         if outputs is not None:
-            outputs.update(ln.split("=", 1) for ln in (dp / "out").read_text().splitlines()
-                           if "=" in ln and not ln.startswith(("moves<<", "MOVES_EOF")))
+            text = (dp / "out").read_text()
+            head, _, tail = text.partition("moves<<MOVES_EOF\n")
+            block, _, rest = tail.partition("MOVES_EOF\n")
+            outputs.update(ln.split("=", 1) for ln in (head + rest).splitlines() if "=" in ln)
+            if tail:
+                outputs["moves"] = block.splitlines()
         calls = (dp / "gh.log").read_text().splitlines() if (dp / "gh.log").exists() else []
         summary = (dp / "summary.md").read_text() if (dp / "summary.md").exists() else ""
         return (skips[-1] if skips else ""), calls, r.stdout + "\nSUMMARY:" + summary
@@ -161,6 +174,110 @@ expect(o.get("title_suffix") == " and 2 more", f"a batch's title counts its comp
 o = {}
 run_step("guard", pin="v0.33.1", version="v0.33.2", open_prs=[], outputs=o)
 expect(o.get("title_suffix") == "", "a single-module bump's title is unchanged")
+
+print("moves.py: versions ordered as Go orders them")
+k = mv.semver_key
+expect(k("v0.10.0") > k("v0.9.0"), "v0.10.0 is newer than v0.9.0 (numbers, not text)")
+expect(k("v0.37.0-rc.1") < k("v0.37.0"), "a pre-release sorts below its release")
+expect(k("v0.36.1") < k("v0.36.2-0.20261225000000-abcdefabcdef") < k("v0.36.2"),
+       "a pseudo-version sorts after the tag it is based on and below the next release")
+expect(k("v1.0.0-alpha") < k("v1.0.0-alpha.1") < k("v1.0.0-beta") < k("v1.0.0-beta.2") < k("v1.0.0-beta.11"),
+       "pre-release identifiers follow SemVer precedence")
+expect(k("v2.0.0+incompatible") == k("v2.0.0") and k("main") is None and k("1.2.3") is None,
+       "build metadata is ignored; a branch name or a bare number is not a module version")
+expect(mv.go_key("1.25") < mv.go_key("1.25.0") < mv.go_key("1.25.3") < mv.go_key("1.26"),
+       "go lines: the language version 1.25 sorts below 1.25.0")
+reqs = mv.requirements("module example.com/x\n\ngo 1.25.3\n\ntoolchain go1.25.5\n\nrequire (\n"
+                       "\tgithub.com/coderaxis/a v0.1.0\n\tgithub.com/coderaxis/b v0.2.0 // indirect\n)\n"
+                       "require github.com/coderaxis/c v0.3.0\n\nreplace (\n"
+                       "\tgithub.com/coderaxis/a v0.1.0 => ../a\n)\n")
+expect(reqs == {"github.com/coderaxis/a": "v0.1.0", "github.com/coderaxis/b": "v0.2.0",
+                "github.com/coderaxis/c": "v0.3.0", "go": "1.25.3"},
+       f"go.mod: both require forms, indirect ones too, and the go line; replace is not a require: {reqs}")
+
+# 2026-12-25, inboxxhq-auth-service #376: the reconcile planned this batch when auth-core's newest
+# release was v0.36.1 and wrote it after the service had merged v0.38.0.
+PC, PSG, AC = ("github.com/coderaxis/platform-contracts-go", "github.com/coderaxis/platform-shared-go",
+               "github.com/coderaxis/auth-core")
+AUTH_GOMOD = (f"module github.com/InboxxHQ-CoderAxis/inboxxhq-auth-service\n\ngo 1.27\n\nrequire (\n"
+              f"\t{AC} v0.38.0\n\t{PC} v0.265.0\n\t{PSG} v1.92.0\n)\n")
+out, notices = mv.plan(AUTH_GOMOD, [(PC, "v0.266.0"), (PSG, "v1.95.0"), (AC, "v0.36.1")],
+                       "platform-contracts-go")
+expect(out["skip"] == "false" and out["module"] == PC and out["companions"] == f"{PSG}@v1.95.0",
+       f"#376 replayed: auth-core v0.38.0 -> v0.36.1 is dropped, the two upgrades stay: {out}")
+expect(out["moves"] == [f"{PC} v0.265.0 v0.266.0", f"{PSG} v1.92.0 v1.95.0"]
+       and out["title_suffix"] == " and 1 more",
+       f"...and the PR body and title count only what is moved: {out['moves']} {out['title_suffix']!r}")
+expect(len(notices) == 1 and AC in notices[0] and "v0.38.0" in notices[0] and notices[0].startswith("::notice::"),
+       f"...and the drop is named in the log: {notices}")
+
+print("action.yaml guard step: a bump never writes a version lower than or equal to the go.mod's")
+o = {}
+skip, calls, _ = run_step("guard", pin="", version="v0.266.0", short="platform-contracts-go", module=PC,
+                          companions=f"{PSG}@v1.95.0 {AC}@v0.36.1", gomod=AUTH_GOMOD, open_prs=[],
+                          outputs=o)
+expect(skip == "false" and o.get("companions") == f"{PSG}@v1.95.0" and AC not in "".join(o.get("moves", [])),
+       f"#376 replayed through the step: auth-core is not moved, the rest is: {o}")
+expect(o.get("module") == PC and o.get("version") == "v0.266.0" and o.get("current") == "v0.265.0"
+       and o.get("title_suffix") == " and 1 more", f"...the primary stays and the title counts one more: {o}")
+o = {}
+skip, calls, _ = run_step("guard", pin="", version="v0.266.0", short="platform-contracts-go", module=PC,
+                          companions=f"{PSG}@v1.95.0 {AC}@v0.38.0", outputs=o,
+                          gomod=AUTH_GOMOD.replace("v0.265.0", "v0.266.0"),
+                          open_prs=prs((40, "chore/bump-platform-contracts-go-v0.265.0")))
+expect(skip == "false" and o.get("module") == PSG and o.get("short") == "platform-shared-go"
+       and o.get("version") == "v1.95.0" and o.get("companions") == "" and o.get("title_suffix") == "",
+       f"a primary already at its version and a companion equal to the go.mod are dropped; the "
+       f"module left is the primary: {o}")
+expect(any(c.startswith("pr list") for c in calls), "...and the open-PR check still runs for it")
+skip, calls, _ = run_step("guard", pin="", version="v0.266.0", short="platform-contracts-go", module=PC,
+                          companions=f"{PSG}@v1.95.0", gomod=AUTH_GOMOD.replace("v0.265.0", "v0.266.0"),
+                          open_prs=prs((41, "chore/bump-platform-shared-go-v1.96.0")))
+expect(skip == "true", "the promoted primary is what the open-PR check compares: a newer open bump of it skips")
+o = {}
+skip, calls, _ = run_step("guard", pin="", version="v0.265.0", short="platform-contracts-go", module=PC,
+                          companions=f"{PSG}@v1.90.0 {AC}@v0.36.1", gomod=AUTH_GOMOD, open_prs=[],
+                          outputs=o)
+expect(skip == "true" and not calls and o.get("moves") == [],
+       f"every move at or below the go.mod: nothing is left, nothing is asked of GitHub, no PR: {o} {calls}")
+o = {}
+skip, _, _ = run_step("guard", pin="", version="v0.266.0", short="platform-contracts-go", module=PC,
+                      companions="github.com/coderaxis/org-core@v0.9.0", gomod=AUTH_GOMOD, open_prs=[],
+                      outputs=o)
+expect(skip == "false" and o.get("companions") == "github.com/coderaxis/org-core@v0.9.0"
+       and "github.com/coderaxis/org-core none v0.9.0" in o.get("moves", []),
+       f"a companion the go.mod does not pin yet is added, as before: {o}")
+o = {}
+skip, _, _ = run_step("guard", pin="v0.0.0-20261201000000-abcdefabcdef", version="v0.1.0", open_prs=[],
+                      outputs=o)
+expect(skip == "false" and o.get("version") == "v0.1.0",
+       f"a pseudo-version pin is older than the first release: the bump proceeds: {o}")
+skip, _, _ = run_step("guard", pin="v0.10.0", version="v0.9.0", open_prs=[])
+expect(skip == "true", "v0.9.0 is a downgrade from v0.10.0 (a text sort would say otherwise)")
+o = {}
+skip, _, _ = run_step("guard", pin="", version="1.25.3", short="go", module="go", open_prs=[], outputs=o,
+                      gomod="module x\n\ngo 1.25.3\n")
+expect(skip == "true", f"the vulnerability reconcile's go move is compared with the go line: {o}")
+
+print("moves.py verify: the write itself never lowers a version")
+with tempfile.TemporaryDirectory() as d:
+    before, after = Path(d) / "before.mod", Path(d) / "after.mod"
+    before.write_text(AUTH_GOMOD)
+    after.write_text(AUTH_GOMOD.replace("v0.38.0", "v0.36.1").replace("v0.265.0", "v0.266.0"))
+    r = subprocess.run([sys.executable, str(MOVES), "verify", "--before", str(before), "--after", str(after)],
+                       capture_output=True, text=True)
+    expect(r.returncode == 1 and f"::error::the bump lowered {AC} v0.38.0 => v0.36.1" in r.stdout,
+           f"a lowered requirement fails the step, by name: rc={r.returncode} {r.stdout.strip()}")
+    after.write_text(AUTH_GOMOD.replace("v0.265.0", "v0.266.0").replace("go 1.27", "go 1.27.1")
+                     .replace(f"\t{PSG} v1.92.0\n", ""))
+    r = subprocess.run([sys.executable, str(MOVES), "verify", "--before", str(before), "--after", str(after)],
+                       capture_output=True, text=True)
+    expect(r.returncode == 0 and not r.stdout, f"upgrades, a raised go line and a requirement tidy dropped pass: "
+                                               f"rc={r.returncode} {r.stdout.strip()}")
+    after.write_text(AUTH_GOMOD.replace("go 1.27", "go 1.26"))
+    r = subprocess.run([sys.executable, str(MOVES), "verify", "--before", str(before), "--after", str(after)],
+                       capture_output=True, text=True)
+    expect(r.returncode == 1 and "go 1.27 => 1.26" in r.stdout, f"a lowered go line fails too: {r.stdout.strip()}")
 
 print("action.yaml verify step (who tests the bump)")
 RULES = ('if [[ "$1 $2" == "api repos/acme/consumer/rules/branches/main" ]]; then '
@@ -219,6 +336,15 @@ expect(by_name.get("Platform module pin policy", {}).get("continue-on-error") is
 bump_run = by_name.get("Bump the pin", {}).get("run", "")
 expect("go get" in bump_run and "go build" not in bump_run,
        "Bump the pin only resolves the pins: a failure there is the one that opens nothing")
+bump_env = by_name.get("Bump the pin", {}).get("env", {})
+expect(all(bump_env.get(k) == f"${{{{ steps.guard.outputs.{k.lower()} }}}}" for k in ("MODULE", "VERSION", "COMPANIONS")),
+       f"Bump the pin writes the moves the guard kept, not the inputs: {bump_env}")
+expect(bump_run.index("go mod tidy") < bump_run.index("verify --before"),
+       "Bump the pin proves, after go get and tidy, that no version went down")
+after_guard = [st for st in steps if st.get("id") != "guard"]
+leaks = [st.get("name") for st in after_guard
+         if any(f"inputs.{i}" in yaml.safe_dump(st) for i in ("module ", "module}", "version", "short", "companions"))]
+expect(not leaks, f"no step after the guard reads the module, version, short or companions inputs: {leaks}")
 names = [s.get("name") for s in steps]
 expect(names.index("Decide whether this job or the PR's required checks test the bump")
        < names.index("Build against the new pin") < names.index("Collect the gate results")
@@ -232,6 +358,9 @@ expect(last.get("name") == "Fail the job when a gate failed"
 cpr = next(s for s in steps if s.get("id") == "cpr")
 expect(cpr["with"]["branch"].startswith("chore/bump-") and cpr["with"]["title"].startswith("chore(deps): bump "),
        "branch keeps the chore/bump- prefix, title keeps 'chore(deps): bump' (tooling finds bump PRs by them)")
+expect(cpr["with"]["branch"] == "chore/bump-${{ steps.guard.outputs.short }}-${{ steps.guard.outputs.version }}"
+       and "${{ steps.guard.outputs.short }} to ${{ steps.guard.outputs.version }}" in cpr["with"]["title"],
+       "branch and title name the primary the guard kept")
 expect("steps.gates.outputs.verdict" in cpr["with"]["body"] and "steps.guard.outputs.moves" in cpr["with"]["body"],
        "the body lists every module moved and says where it was tested")
 outv = yaml.safe_load(ACTION.read_text())["outputs"]["skipped"]["value"]
