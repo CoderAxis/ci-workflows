@@ -98,6 +98,7 @@ canary
 
 # --- providers -------------------------------------------------------------------------------
 Twilio
+Telnyx
 Stripe
 SendGrid
 BYOT
