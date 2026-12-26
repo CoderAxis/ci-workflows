@@ -1072,6 +1072,13 @@ jobs:
       - name: keep-prs-fresh (which PRs are updated, and how)
         run: python3 scripts/test_keep_prs_fresh.py
 
+      # openapi-bundle-sync copies each registry publication into platform-contracts' bundle and
+      # merges the copy once that PR's own checks passed. Run against throwaway git repositories and
+      # a fake gh: what reaches the branch, that a re-run pushes nothing, that only the bot's PR of
+      # existing bundle entries is merged, and only at the commit its checks ran on.
+      - name: openapi-bundle-sync (what is pushed, and what is merged)
+        run: python3 scripts/test_openapi_bundle_sync.py
+
       # Which people's PRs merge themselves when green, that infra is never among them, and that a
       # repository whose main requires no check is refused rather than merged before its CI.
       - name: auto-merge (which PRs merge themselves, and where)
