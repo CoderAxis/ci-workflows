@@ -224,7 +224,22 @@ def workflow_tests() -> None:
     central = next(st for st in steps if (st.get("with") or {}).get("repository") == "coderaxis/ci-workflows")
     expect(central["with"].get("ref") == "v1" and central["with"].get("path") == "central",
            "the guard comes from this repository at v1, beside the app's checkout")
-    expect(job["permissions"] == {"contents": "read", "id-token": "write"}, "the job can mint the read token and nothing more")
+    expect(job["permissions"] == {"contents": "read"}, "the job's own token reads the app and nothing more")
+    # 2026-12-26, the first live run: the read scope (coderaxis-module-reader) has no pull-request
+    # permission, so the guard got 403 looking up the pull request that carried web-app's pin.
+    reader = by_id["coretoken"]
+    expect(reader.get("uses") == "actions/create-github-app-token@v1"
+           and reader["with"].get("owner") == "${{ steps.pin.outputs.core_owner }}"
+           and reader["with"].get("repositories") == "${{ steps.pin.outputs.core_name }}",
+           "frontend-core is read with the release bot, minted for that one repository")
+    perms = {k: v for k, v in reader["with"].items() if k.startswith("permission-")}
+    expect(perms == {"permission-contents": "read", "permission-pull-requests": "read"},
+           f"narrowed to reading commits and pull requests: {perms}")
+    expect(guard["env"].get("CORE_TOKEN") == sweep["env"].get("CORE_TOKEN") == "${{ steps.coretoken.outputs.token }}",
+           "the guard and the sweep both read frontend-core with it")
+    expect(order.index("coretoken") < order.index("guard"), "minted before the guard asks")
+    expect(not any("ci-app-token" in str(st.get("uses", "")) for st in steps),
+           "no read-scope token: it cannot see the pull requests the guard asks about")
     expect(job.get("concurrency", {}).get("cancel-in-progress") is False, "one run at a time per app, none cancelled")
     on = wf.get("on") or wf.get(True)
     expect(set(on["workflow_call"]["secrets"]) == {"RELEASE_BOT_APP_ID", "RELEASE_BOT_APP_PRIVATE_KEY"},
