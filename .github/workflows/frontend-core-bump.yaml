@@ -1,0 +1,299 @@
+name: frontend-core bump (reusable)
+
+# Moves an app's `.frontend-core-ref` forward to the frontend-core commit it was told about, through
+# a pull request the app's own CI gates, and never backwards.
+#
+# THE FILE THIS MAINTAINS. `.frontend-core-ref` records one commit of coderaxis/frontend-core
+# (`core_sha=`). The app's Dockerfile fetches exactly that commit for @inboxxhq/web-platform,
+# web-design and enterprise-contracts, so this file, not package.json or the lockfile, decides which
+# shared sources ship in the image.
+#
+# WHO CALLS IT. Each app keeps a thin caller of the same name, `.github/workflows/frontend-core-bump.yaml`
+# (WFC-0006 admits a thin caller only under the published name), that listens for
+# `repository_dispatch: frontend-core-updated` (sent by content-fanout.yaml on every frontend-core
+# push, and again by cascade-reconcile.yaml to any app still behind) and calls this at @v1. The
+# listener stays in the app because content-fanout checks, before it dispatches, that the app
+# listens for the event. The logic is here because it was one file, bump-core-modules.yml, copied
+# into every app, where no central fix reached it.
+#
+# NEVER BACKWARDS. A commit that differs from the pin is not necessarily newer than it. On
+# 2026-12-24 inboxxhq-web-app #542 pinned the head of the open frontend-core #207, which its own
+# change needed; every tip after that lacked it, and the bump opened a revert for each one (web-app
+# #543 to #552, re-opened as each was closed). Dispatches also arrive out of order, so an older tip
+# was written after a newer one merged (inboxxhq-web-console #475). So before it writes, the job
+# asks scripts/frontend_core_pin.py whether the requested commit CARRIES the pin: contains it, or
+# contains the merge of the pull request that carried it. If not, it writes nothing and says why.
+# A comparison that cannot be read fails the job: a pin moved backwards ships a revert to dev.
+#
+# STALE PULL REQUESTS ARE CLOSED. Every run, written or not, closes the open
+# chore/bump-frontend-core-* pull requests whose commit does not carry the pin main has now (merging
+# one would move the pin backwards), with a comment saying why. Nothing else is touched.
+#
+# WHY A PULL REQUEST AND NOT A PUSH TO MAIN. main is the app's delivery trigger, so a push would put
+# an unverified frontend-core commit into dev. The PR makes the app's own CI (its production build
+# and unit gate) the gate on the upgrade; auto-merge carries it to dev once that CI is green.
+#
+# TOKENS. Both come from the release-bot App secrets the caller forwards (the publish role behind
+# ci-app-token admits only the listed publishing workflows). frontend-core is private, and whether a
+# pin landed is answered from its pull requests, which the read scope (coderaxis-module-reader) cannot
+# see: its token got 403 there on the first live run. So the guard and the sweep read frontend-core
+# with the bot narrowed to contents:read and pull_requests:read on that one repository, and a second
+# token, for this app only, writes the pull request.
+#
+# Caller (.github/workflows/frontend-core-bump.yaml in the app):
+#
+#   on:
+#     repository_dispatch:
+#       types: [frontend-core-updated]
+#     workflow_dispatch:
+#       inputs:
+#         sha: {description: "frontend-core commit (40 hex). Empty: its main.", required: false, type: string}
+#   permissions:
+#     contents: read
+#   jobs:
+#     bump:
+#       permissions:
+#         contents: read
+#       uses: coderaxis/ci-workflows/.github/workflows/frontend-core-bump.yaml@v1
+#       with:
+#         sha: ${{ github.event.client_payload.sha || inputs.sha }}
+#         run_url: ${{ github.event.client_payload.run_url }}
+#       secrets:
+#         RELEASE_BOT_APP_ID: ${{ secrets.RELEASE_BOT_APP_ID }}
+#         RELEASE_BOT_APP_PRIVATE_KEY: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: "frontend-core commit to pin (full 40-character SHA). Empty: frontend-core's default branch now."
+        required: false
+        type: string
+        default: ""
+      run_url:
+        description: "The run that sent the update, for the pull request body."
+        required: false
+        type: string
+        default: ""
+    secrets:
+      RELEASE_BOT_APP_ID:
+        required: true
+      RELEASE_BOT_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    name: Move .frontend-core-ref forward
+    runs-on: inboxxhq-ci
+    timeout-minutes: 15
+    # One at a time per app: two runs reading the same pin would each open a pull request.
+    concurrency:
+      group: frontend-core-bump-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the app
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: consumer
+
+      - name: Read the pin
+        id: pin
+        shell: bash
+        working-directory: consumer
+        run: |
+          set -euo pipefail
+          PIN=.frontend-core-ref
+          if [[ ! -f "${PIN}" ]]; then
+            echo "::error::${PIN} is missing, so there is no pin to advance. The Dockerfile falls back"
+            echo "to a branch without it, so this app would build against whatever frontend-core main"
+            echo "happens to be. Restore the file rather than letting that stand."
+            exit 1
+          fi
+          CORE_REPO="$(sed -n 's/^core_repo=//p' "${PIN}" | head -n1)"
+          CORE_REPO="${CORE_REPO:-coderaxis/frontend-core}"
+          CURRENT="$(sed -n 's/^core_sha=//p' "${PIN}" | head -n1)"
+          if [[ ! "${CURRENT}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::${PIN} has no full core_sha= line ('${CURRENT}'), so there is no pin to compare with."
+            exit 1
+          fi
+          {
+            echo "core_repo=${CORE_REPO}"
+            echo "core_owner=${CORE_REPO%%/*}"
+            echo "core_name=${CORE_REPO##*/}"
+            echo "current=${CURRENT}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Mint a frontend-core reader (commits and pull requests, nothing else)
+        id: coretoken
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+          owner: ${{ steps.pin.outputs.core_owner }}
+          repositories: ${{ steps.pin.outputs.core_name }}
+          permission-contents: read
+          permission-pull-requests: read
+
+      - name: Resolve the requested commit
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.coretoken.outputs.token }}
+          CORE_REPO: ${{ steps.pin.outputs.core_repo }}
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          SHA="${INPUT_SHA}"
+          if [[ -z "${SHA}" ]]; then
+            SHA="$(gh api "repos/${CORE_REPO}/commits/HEAD" --jq .sha)"
+            echo "::notice::no commit supplied; resolved ${CORE_REPO}'s default branch to ${SHA}"
+          fi
+          # Validated rather than trusted: the image build fetches this value, so a malformed or
+          # short SHA is a build that fails or falls back to a branch nobody chose.
+          if [[ ! "${SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::'${SHA}' is not a full 40-character commit SHA, so it cannot be pinned."
+            exit 1
+          fi
+          {
+            echo "sha=${SHA}"
+            echo "short=${SHA:0:9}"
+            echo "branch=chore/bump-frontend-core-${SHA:0:9}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Check out the guard
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: central
+          sparse-checkout: scripts
+
+      - name: Does the commit carry the pin this app has?
+        id: guard
+        shell: bash
+        env:
+          CORE_TOKEN: ${{ steps.coretoken.outputs.token }}
+          CORE_REPO: ${{ steps.pin.outputs.core_repo }}
+          CURRENT: ${{ steps.pin.outputs.current }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${CURRENT}" == "${SHA}" ]]; then
+            # Not a failure: fan-out does not depend on the app's state, and a re-notification or a
+            # manual re-run lands here legitimately.
+            echo "::notice::already pinned to ${SHA}; nothing to do"
+            echo "carries=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          out="$(python3 central/scripts/frontend_core_pin.py check \
+                   --core "${CORE_REPO}" --pin "${CURRENT}" --target "${SHA}")"
+          echo "${out}" >> "${GITHUB_OUTPUT}"
+          reason="$(sed -n 's/^reason=//p' <<<"${out}")"
+          if grep -qx 'carries=true' <<<"${out}"; then
+            echo "${reason}"
+          else
+            echo "::notice::not moving the pin: ${reason}"
+          fi
+
+      - name: Rewrite the pin
+        id: bump
+        if: steps.guard.outputs.carries == 'true'
+        shell: bash
+        working-directory: consumer
+        env:
+          SHA: ${{ steps.target.outputs.sha }}
+          CURRENT: ${{ steps.pin.outputs.current }}
+        run: |
+          set -euo pipefail
+          PIN=.frontend-core-ref
+          # Only the two data lines are touched: the file's comments explain why the pin exists and
+          # what breaks when it is stale, and a bot that deletes them is how the next person
+          # concludes the pin is unmanaged.
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sed -i "s|^core_sha=.*|core_sha=${SHA}|" "${PIN}"
+          sed -i "s|^bumped_at=.*|bumped_at=${NOW}|" "${PIN}"
+          if git diff --quiet -- "${PIN}"; then
+            echo "::error::${PIN} was not modified, so its core_sha= line does not match the expected"
+            echo "format and this workflow cannot maintain it."
+            exit 1
+          fi
+          { echo "changed=true"; echo "previous=${CURRENT:0:9}"; } >> "${GITHUB_OUTPUT}"
+
+      - name: Mint release-bot token (GitHub App)
+        id: bottoken
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+
+      # Cleanup, not the gate: a failure here is annotated and never stops a correct bump.
+      - name: Close bump pull requests that would move the pin backwards
+        continue-on-error: true
+        shell: bash
+        env:
+          CORE_TOKEN: ${{ steps.coretoken.outputs.token }}
+          CONSUMER_TOKEN: ${{ steps.bottoken.outputs.token }}
+          CORE_REPO: ${{ steps.pin.outputs.core_repo }}
+          CONSUMER: ${{ github.repository }}
+          CURRENT: ${{ steps.pin.outputs.current }}
+          KEEP: ${{ steps.bump.outputs.changed == 'true' && steps.target.outputs.branch || '' }}
+        run: |
+          set -euo pipefail
+          python3 central/scripts/frontend_core_pin.py sweep \
+            --core "${CORE_REPO}" --consumer "${CONSUMER}" --pin "${CURRENT}" --keep "${KEEP}"
+
+      - name: Create pull request
+        if: steps.bump.outputs.changed == 'true'
+        id: cpr
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ steps.bottoken.outputs.token }}
+          path: consumer
+          add-paths: .frontend-core-ref
+          branch: ${{ steps.target.outputs.branch }}
+          # main: the apps are delivered single-main (deploy.yaml builds on push to main and pins
+          # the digest into the dev overlay).
+          base: main
+          delete-branch: true
+          labels: |
+            dependencies
+            frontend-core
+          title: "chore(deps): bump frontend-core to ${{ steps.target.outputs.short }}"
+          body: |
+            ## Summary
+            Automated bump from frontend-core's fan-out.
+
+            | Field | Value |
+            | --- | --- |
+            | Artifact | `${{ steps.pin.outputs.core_repo }}` |
+            | From | `${{ steps.bump.outputs.previous }}` |
+            | To | `${{ steps.target.outputs.short }}` |
+            | Carries the old pin | ${{ steps.guard.outputs.reason }} |
+            | Source run | ${{ inputs.run_url }} |
+
+            This advances the commit the image build fetches the shared frontend packages from. CI
+            on this PR compiles and tests this app against that commit, which is the gate on the
+            upgrade; merging is what makes it reach dev.
+
+            ## Checklist
+            - [ ] CI green on this PR
+
+      - name: Enable auto-merge
+        if: steps.bump.outputs.changed == 'true' && steps.cpr.outputs.pull-request-number != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.bottoken.outputs.token }}
+          PR: ${{ steps.cpr.outputs.pull-request-number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Unconditional: there is no version to infer breakingness from. Green CI is the whole
+          # gate, and auto-merge withholds the merge until it is green rather than bypassing it.
+          gh pr merge "${PR}" --repo "${REPO}" --squash --auto \
+            || echo "::warning::could not enable auto-merge on #${PR}; it needs a manual merge"

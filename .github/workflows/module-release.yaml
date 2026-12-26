@@ -164,6 +164,11 @@ jobs:
           set -euo pipefail
           case "${KIND}" in
             core|schema|shared-library) ;;
+            template)
+              echo "::error::repo_kind=template is the repository new services are cut from. It is" \
+                   "copied, never required, so it has no version to tag and no consumer to bump."
+              exit 1
+              ;;
             *)
               echo "::error::repo_kind=${KIND} is not a releasable Go module. Deployables publish an" \
                    "image through service-ci.yaml and are pinned by digest, not tagged as modules."

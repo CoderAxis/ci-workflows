@@ -87,15 +87,33 @@ def load_bindings(catalog_root: pathlib.Path) -> tuple[dict, dict]:
     # run central CI on its own release because the resolver did not know what it was. They bind
     # the same way, by immutable id, and are marked with their own kind so the gates that assume
     # a service (coverage tier, Dockerfile capabilities, deploy) do not fire on a library.
+    #
+    # Every artifact is a shared library to these gates EXCEPT a template. client-skeleton-service
+    # is the repository every new deployable is cut from, so it has a deployable's shape (cmd/,
+    # internal/, a Dockerfile, the 119-item documentation tree) while being nothing anyone may
+    # deliver: it has no image, no GitOps overlay and no version. Neither existing kind fits.
+    # As a shared library it would be checked against the lean library shape and owe a
+    # release.yaml lane; bound as a service it would build, publish and deploy an image of a
+    # placeholder. So it is a kind of its own, which the structure and docs gates read
+    # as "the shape of the thing it templates" and which `deployable` below is false for, so the
+    # image, pin and deploy jobs never see it. template_of is checked in resolve(), against the
+    # one repository it describes, so a bad entry stops that pipeline and nobody else's.
     artifacts = catalog_root / "catalog" / "artifacts"
     for path in sorted(artifacts.glob("*.yaml")) if artifacts.is_dir() else []:
         entry = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         block = entry.get("repository") or {}
         gid = block.get("github_id")
         if gid:
+            kind = "template" if entry.get("type") == "template" else "shared-library"
             by_id.setdefault(int(gid), entry)
-            expected.setdefault(int(gid), (block.get("name"), "shared-library"))
+            expected.setdefault(int(gid), (block.get("name"), kind))
     return by_id, expected
+
+
+# The repository kinds a template may stand for. Only a deployable is templated today; a template
+# of anything else would be checked in a shape this pipeline does not assign it, so it is refused
+# by name instead of falling through to whichever shape a gate happens to default to.
+TEMPLATED_KINDS = ("deployable",)
 
 
 def resolve_role(entry: dict, *, has_events: bool, owns_db: bool) -> str:
@@ -297,6 +315,14 @@ def resolve(catalog_root: pathlib.Path, repo_full: str, repo_id: int,
             "is what stopped this build from publishing under the wrong service."
         )
 
+    if repo_kind == "template" and entry.get("template_of") not in TEMPLATED_KINDS:
+        raise Unresolved(
+            f"repository id {repo_id} ({repo_full}) is catalogued as a template of "
+            f"{entry.get('template_of')!r}, but central CI checks a template only in the shape of "
+            f"one of: {', '.join(TEMPLATED_KINDS)}. Set template_of in its catalog/artifacts entry; "
+            "a template of an unsupported kind gets no pipeline rather than the wrong one."
+        )
+
     interfaces = entry.get("interfaces") or {}
     events = interfaces.get("events") or {}
     database = entry.get("database") or {}
@@ -306,7 +332,8 @@ def resolve(catalog_root: pathlib.Path, repo_full: str, repo_id: int,
     owns_db = database.get("mode") == "owned"
     tier = str(entry.get("service_tier") or entry.get("tier") or "unknown")
     # Which catalog block bound this id is authoritative. The name suffix is only a fallback for
-    # an entry that predates the kind-aware bindings.
+    # an entry that predates the kind-aware bindings. A template is false here even though it is
+    # named like a service: this flag is what the Dockerfile, image and deploy jobs key on.
     deployable = (repo_kind == "deployable"
                   if repo_kind != "unknown" else (want or repo).endswith(DEPLOYABLE_SUFFIXES))
 

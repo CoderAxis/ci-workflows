@@ -556,6 +556,10 @@ PROFILES = {
                    "has_rest": "true"},
     "library": {"language": "go", "deployable": "false", "repo_kind": "core", "has_rest": "false"},
     "schema": {"language": "sql", "deployable": "false", "repo_kind": "schema", "has_rest": "false"},
+    # What resolve_service_identity.py answers for client-skeleton-service: a deployable's shape,
+    # never deployable. An artifact entry declares no interfaces, so has_rest is always false.
+    "template": {"language": "go", "deployable": "false", "repo_kind": "template",
+                 "has_rest": "false"},
 }
 
 
@@ -638,6 +642,86 @@ def test_the_keep_list_reasons_still_hold() -> None:
                "dependency-review is kept only because it never runs on a push; it now does")
     expect(jobs["codeql"].get("permissions", {}).get("security-events") == "write",
            "codeql is kept to upload main's analysis; it no longer uploads")
+
+
+def _step(job: str, name: str) -> dict:
+    for s in _workflow()["jobs"][job].get("steps") or []:
+        if s.get("name") == name:
+            return s
+    raise KeyError(f"service-ci.yaml job {job} has no step named {name!r}")
+
+
+def _run_step(job: str, name: str, workdir: Path, **env: str) -> int:
+    """Run one step's `run:` block the way GitHub runs `shell: bash` (test_docker_test_packages.py)."""
+    import subprocess
+
+    script = workdir.parent / "step.sh"
+    script.write_text(_step(job, name)["run"], encoding="utf-8")
+    proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+                          cwd=workdir, env={"PATH": os.environ["PATH"], **env},
+                          capture_output=True, text=True)
+    return proc.returncode
+
+
+STRUCTURE_STEP = "Required files, directories and Make targets"
+LANES_STEP = "Required and forbidden workflow lanes"
+
+
+def _deployable_shaped_tree(root: Path) -> Path:
+    tree = root / "client-template"
+    for d in ("cmd", "internal", "scripts", "tests", "docs", ".github/workflows"):
+        (tree / d).mkdir(parents=True)
+    for f in ("README.md", "go.mod", "Dockerfile", "service.contract.yaml",
+              ".github/workflows/ci.yaml"):
+        (tree / f).write_text("x\n", encoding="utf-8")
+    (tree / "Makefile").write_text(
+        "".join(f"{t}:\n\t@true\n" for t in ("build", "run", "clean", "test", "lint", "fmt", "ci")),
+        encoding="utf-8")
+    return tree
+
+
+def test_a_template_is_checked_in_its_templates_shape_and_never_delivered() -> None:
+    """The template kind: every check a service gets, none of the delivery.
+
+    `artifact` builds the image and writes the GitOps pin and `dockerfile` gates that image, so a
+    template reaching either would publish a placeholder service. Both key on `deployable`, which
+    the resolver answers false for a template; evaluated here on every main-branch event, verified
+    or not, with the deployable profile as the control that the same `if:` does run.
+    """
+    jobs = _workflow()["jobs"]
+    for name in ("artifact", "dockerfile"):
+        expect(gh_expr.job_runs(jobs[name], _ctx("push", "deployable", "false")),
+               f"{name} must run for a deployable on a main push, or this test proves nothing")
+        for event in ("push", "workflow_dispatch"):
+            for verified in ("false", "true", ""):
+                expect(not gh_expr.job_runs(jobs[name], _ctx(event, "template", verified)),
+                       f"{name} must never run for a template ({event} to main, verified="
+                       f"{verified!r}); if: {_cond(jobs[name])!r}")
+
+    # The checks it is onboarded for do run, on the same push.
+    for name in ("build-test", "codeql", "structure", "lanes", "vulnerabilities", "docs",
+                 "source-invariants", "docker-tests", "events", "sqlc", "ci-passed"):
+        expect(gh_expr.job_runs(jobs[name], _ctx("push", "template", "false")),
+               f"{name} must run for a template; if: {_cond(jobs[name])!r}")
+
+    # The structure gate holds a template to the deployable shape, not the lean library one: the
+    # same tree passes as a template and fails once it loses the Dockerfile a service needs, while
+    # a shared library without one still passes. An unnamed kind keeps failing loudly.
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = _deployable_shaped_tree(Path(tmp))
+        expect(_run_step("structure", STRUCTURE_STEP, tree, REPO_KIND="template") == 0,
+               "a deployable-shaped template must pass the structure gate")
+        expect(_run_step("lanes", LANES_STEP, tree, REPO_KIND="template", HAS_REST="false") == 0,
+               "a template with ci.yaml alone must pass the lanes gate: it publishes nothing, so "
+               "it owes no release.yaml")
+        (tree / "Dockerfile").unlink()
+        expect(_run_step("structure", STRUCTURE_STEP, tree, REPO_KIND="template") != 0,
+               "a template without a Dockerfile must fail: every service cut from it needs one")
+        expect(_run_step("structure", STRUCTURE_STEP, tree, REPO_KIND="shared-library") == 0,
+               "control: the lean shared-library shape does not ask for a Dockerfile")
+        for step_job, step_name in (("structure", STRUCTURE_STEP), ("lanes", LANES_STEP)):
+            expect(_run_step(step_job, step_name, tree, REPO_KIND="templat", HAS_REST="false") != 0,
+                   f"{step_job}: an unknown repo_kind must still fail in the *) arm")
 
 
 def test_the_classifier_job() -> None:

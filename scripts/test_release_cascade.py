@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "bump-module-pin"))
 
-from resolve_service_identity import resolve  # noqa: E402
+from resolve_service_identity import Unresolved, resolve  # noqa: E402
 
 HERE = pathlib.Path(__file__).parent
 CATALOG = HERE / "testdata" / "release-cascade-catalog"
@@ -46,6 +47,8 @@ CHECKER = HERE / "check_module_pins.py"
 
 CORE_ID, SCHEMA_ID, DEPLOYABLE_ID, SHARED_ID = 900000001, 900000002, 900000003, 900000004
 ADAPTER_CORE_ID, ADAPTER_SCHEMA_ID = 900000005, 900000006
+# 900000007 is the adapter family's deployable (fixture-adapter-service.yaml).
+TEMPLATE_ID = 900000008
 CORE_MOD = "github.com/coderaxis/fixture-core"
 SCHEMA_MOD = "github.com/coderaxis/fixture-core-postgres"
 SHARED_MOD = "github.com/coderaxis/fixture-shared"
@@ -123,6 +126,62 @@ def test_shared_library_fan_out() -> None:
     # Ordered, so a consumer is never asked to move to a version that does not exist yet.
     check("consumers are ordered by release level",
           [c["level"] for c in consumers], sorted(c["level"] for c in consumers))
+
+
+def test_template_is_checked_and_never_delivered() -> None:
+    """A template resolves to its own kind: checked in a deployable's shape, delivering nothing.
+
+    client-skeleton-service is cut into every new deployable, so it must run central CI, but as
+    a shared library its structure and lanes would be judged against the wrong shape, and as a
+    service it would build, pin and deploy an image of a placeholder. `deployable` is
+    the flag the Dockerfile, image and deploy jobs key on, and an empty module path is what
+    module-release refuses, so those two values are the fences pinned here.
+    """
+    print("\ntemplate (checked in its template's shape, never delivered)")
+
+    tpl = facts("coderaxis/fixture-template-service", TEMPLATE_ID)
+    check("template resolves to its own kind", tpl["repo_kind"], "template")
+    check("template is not deployable (no Dockerfile gate, image, pin or deploy)",
+          tpl["deployable"], "false")
+    # resolve_capabilities raises only for a deployable that has no matrix row; a template has
+    # neither, so it resolves to an empty set rather than failing or borrowing a service's.
+    check("template has no Dockerfile capabilities", tpl["capabilities"], "")
+    check("template is not releasable as a module", tpl["module_path"], "")
+    check("template reaches nobody", json.loads(tpl["consumers"]), [])
+    check("template pins no family module", json.loads(tpl["required_modules"]), [])
+    check("template has no upstream", tpl["upstream_module"], "")
+    check("template has no tier, so the default coverage gate applies",
+          tpl["coverage_threshold"], "50")
+    check("template builds with the toolchain its entry declares", tpl["language"], "go")
+    # The type that used to be every artifact's kind is untouched by the new branch.
+    check("a shared library is still a shared library",
+          facts("coderaxis/fixture-shared", SHARED_ID)["repo_kind"], "shared-library")
+
+    # Only a deployable is templated. Anything else would be checked in a shape nobody chose, so
+    # the template's own pipeline stops - and only its own: the catalog is read by every repo's
+    # CI, and one bad entry must not stop the fleet.
+    import yaml  # the release-cascade job installs PyYAML, as for bump_steps()
+
+    for bad in ("core", "shared-library", None):
+        root = pathlib.Path(tempfile.mkdtemp()) / "catalog-root"
+        shutil.copytree(CATALOG, root)
+        entry_path = root / "catalog" / "artifacts" / "fixture-template-service.yaml"
+        entry = yaml.safe_load(entry_path.read_text(encoding="utf-8"))
+        if bad is None:
+            entry.pop("template_of")
+        else:
+            entry["template_of"] = bad
+        entry_path.write_text(yaml.safe_dump(entry), encoding="utf-8")
+
+        try:
+            resolve(root, "coderaxis/fixture-template-service", TEMPLATE_ID)
+            raised = ""
+        except Unresolved as exc:
+            raised = str(exc.code)
+        check(f"template_of={bad!r} is refused by name",
+              ("::error::" in raised, "template_of" in raised), (True, True))
+        check(f"...and template_of={bad!r} stops no other repository",
+              resolve(root, "coderaxis/fixture-shared", SHARED_ID)["repo_kind"], "shared-library")
 
 
 def test_cycle_is_withheld() -> None:
@@ -715,8 +774,10 @@ def test_coalescing_branch_prefix() -> None:
     batch = svc_rows(coalesce_plan(rel, 5.0)).get("batch", {})
     action = yaml_load(BUMP_ACTION)
     cpr = next(st for st in action["runs"]["steps"] if st.get("id") == "cpr")
-    branch = cpr["with"]["branch"].replace("${{ inputs.short }}", batch.get("short", "?")) \
-                                  .replace("${{ inputs.version }}", batch.get("version", "?"))
+    # The guard names the branch after the primary it keeps, which is the row's own primary
+    # whenever the consumer is behind on it.
+    branch = cpr["with"]["branch"].replace("${{ steps.guard.outputs.short }}", batch.get("short", "?")) \
+                                  .replace("${{ steps.guard.outputs.version }}", batch.get("version", "?"))
     check("a batch's branch is chore/bump-<most upstream module>-<its version>",
           branch, "chore/bump-platform-contracts-go-v0.12.0")
     moves = [(batch["short"], batch["version"])] + [
@@ -781,6 +842,7 @@ def main() -> int:
     print("release cascade: dependency DAG derivation")
     test_fan_out_downward()
     test_shared_library_fan_out()
+    test_template_is_checked_and_never_delivered()
     test_cycle_is_withheld()
     test_pins_upward()
     test_pin_policy()

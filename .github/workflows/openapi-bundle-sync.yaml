@@ -1,0 +1,213 @@
+name: OpenAPI bundle sync (reusable)
+
+# Copies every registry publication into platform-contracts' OpenAPI bundle, and merges the copy once
+# platform-contracts' own CI has passed on it.
+#
+# WHY. openapi/services/** in coderaxis/platform-contracts is a copy of the contract registry's
+# <service>/latest.json files (ADR-0047), and its `contracts-drift / OpenAPI bundle drift` job holds
+# the two equal. A service publishes to the registry from openapi-contract.yaml on every merged spec
+# change, but nothing carried a publication on into the bundle, so each one turned that job red on
+# main and on every open PR until someone ran tooling/generators/sync_openapi_bundle.py by hand and
+# merged the result (platform-contracts #323, #324, #325, #327 and #330 on 2026-12-25 alone). The
+# drift job stays the check; this is what now satisfies it.
+#
+# TWO MODES, ONE FILE, because the release bot admits a job only by the file it is defined in, and
+# both halves need it:
+#
+#   open   the registry's release.yaml calls it on every publication (and platform-contracts' ci.yaml
+#          on its schedule, as the safety net). It runs platform-contracts' own generator against the
+#          registry's main and commits the result to one branch, `chore/openapi-bundle-sync`, on top
+#          of platform-contracts' main, then opens or refreshes the PR. Nothing to copy: an open sync
+#          PR is superseded and closed.
+#
+#   merge  platform-contracts' ci.yaml calls it on the sync PR, `needs:` that run's checks, so it runs
+#          only once they passed - the drift job among them, judging exactly the files this PR
+#          changes. GitHub's auto-merge is not used: platform-contracts' main requires no check, and
+#          with nothing required `--auto` merges at once, before CI (order-core #122, 2026-12-04).
+#          It merges only the release bot's PR on the sync branch, only at the commit the checks ran
+#          on, and only when every changed file is an existing bundle entry.
+#
+# WHY THE RELEASE BOT. A push or merge made with a run's own GITHUB_TOKEN starts no workflow, so the
+# sync PR would get no CI and its merge would start no CI on main. The bot is minted for
+# platform-contracts alone. It admits a job by its job_workflow_ref, which names the file a job is
+# DEFINED in at the ref it was called with, so both callers must use `@v1` and inboxxhq-infra's
+# environments/management/ci-identity must list `openapi-bundle-sync.yaml@refs/tags/v1`. Renaming
+# this file revokes that grant. The registry and the dry run read with the module reader, which every
+# central workflow may mint.
+#
+# Callers (WFC-0006 permits no workflow file but ci.yaml and release.yaml, so each is a job):
+#
+#   # inboxxhq-api-contracts release.yaml
+#   bundle-sync:
+#     if: github.ref == 'refs/heads/main'
+#     uses: coderaxis/ci-workflows/.github/workflows/openapi-bundle-sync.yaml@v1
+#     with: { mode: open }
+#     permissions: { contents: read, id-token: write }
+#
+#   # platform-contracts ci.yaml
+#   bundle-sync-merge:
+#     needs: [workflow-lint, proto-contract, contracts-drift]
+#     if: github.event_name == 'pull_request' && github.head_ref == 'chore/openapi-bundle-sync'
+#     uses: coderaxis/ci-workflows/.github/workflows/openapi-bundle-sync.yaml@v1
+#     with: { mode: merge }
+#     permissions: { contents: read, id-token: write }
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "`open` (copy the registry into the bundle and open the sync PR) or `merge` (merge the sync PR its checks passed on)."
+        required: true
+        type: string
+      contracts_repo:
+        description: "Repository holding the bundle (open mode; merge mode acts on its caller)."
+        required: false
+        type: string
+        default: coderaxis/platform-contracts
+      registry_repo:
+        description: "The per-service OpenAPI contract registry."
+        required: false
+        type: string
+        default: InboxxHQ-CoderAxis/inboxxhq-api-contracts
+      dry_run:
+        description: "open mode: compute and print the sync commit, read-only; push and open nothing."
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  open:
+    name: Open the bundle sync PR
+    if: inputs.mode == 'open'
+    runs-on: inboxxhq-ci
+    timeout-minutes: 15
+    # Queued, never cancelled: each run copies the registry's main as it finds it, so the run for the
+    # newest publication comes last and the branch ends on the newest registry.
+    concurrency:
+      group: openapi-bundle-sync-open
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # the OIDC proof ci-app-token trades for the App keys
+    steps:
+      - name: Checkout the central scripts
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .openapi-bundle-sync-central
+          sparse-checkout: scripts
+
+      - name: Resolve repositories
+        id: r
+        shell: bash
+        env:
+          CONTRACTS_REPO: ${{ inputs.contracts_repo }}
+          REGISTRY_REPO: ${{ inputs.registry_repo }}
+        run: |
+          set -euo pipefail
+          {
+            echo "contracts_owner=${CONTRACTS_REPO%%/*}"; echo "contracts_name=${CONTRACTS_REPO##*/}"
+            echo "registry_owner=${REGISTRY_REPO%%/*}"; echo "registry_name=${REGISTRY_REPO##*/}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Mint registry read token
+        id: registry_token
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: read
+          owner: ${{ steps.r.outputs.registry_owner }}
+          repositories: ${{ steps.r.outputs.registry_name }}
+
+      - name: Mint a token whose pushes start the sync PR's CI
+        id: write_token
+        if: ${{ !inputs.dry_run }}
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: publish
+          owner: ${{ steps.r.outputs.contracts_owner }}
+          repositories: ${{ steps.r.outputs.contracts_name }}
+
+      - name: Mint a read token (dry run)
+        id: read_token
+        if: ${{ inputs.dry_run }}
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: read
+          owner: ${{ steps.r.outputs.contracts_owner }}
+          repositories: ${{ steps.r.outputs.contracts_name }}
+
+      - name: Checkout the registry
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.registry_repo }}
+          token: ${{ steps.registry_token.outputs.token }}
+          path: inboxxhq-api-contracts
+          persist-credentials: false
+
+      # A real sync always copies onto main. Left to its default, checkout takes the caller's own
+      # event ref whenever the caller IS the contracts repository, so a call from one of its pull
+      # requests would push that PR's tree as the sync. A dry run keeps the default on purpose: from
+      # a pull request it previews what the sync would commit if that PR's tree were main.
+      - name: Checkout the bundle's repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.contracts_repo }}
+          ref: ${{ !inputs.dry_run && 'main' || '' }}
+          token: ${{ steps.write_token.outputs.token || steps.read_token.outputs.token }}
+          path: platform-contracts
+
+      # The contracts repository's own generator, not a copy of its mapping: the drift check runs the
+      # same file, so what this commits is by construction what that check accepts.
+      - name: Run the bundle generator against the registry
+        working-directory: platform-contracts
+        env:
+          INBOXXHQ_REGISTRY: ${{ github.workspace }}/inboxxhq-api-contracts
+        run: python3 tooling/generators/sync_openapi_bundle.py
+
+      - name: Commit, push and open or refresh the sync PR
+        env:
+          GH_TOKEN: ${{ steps.write_token.outputs.token || steps.read_token.outputs.token }}
+          CONTRACTS_REPO: ${{ inputs.contracts_repo }}
+          REGISTRY_REPO: ${{ inputs.registry_repo }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # DRY_RUN is one flag or nothing
+          python3 .openapi-bundle-sync-central/scripts/openapi_bundle_sync.py open \
+            --contracts platform-contracts --registry inboxxhq-api-contracts \
+            --repo "${CONTRACTS_REPO}" --registry-repo "${REGISTRY_REPO}" ${DRY_RUN}
+
+  merge:
+    name: Merge the bundle sync PR
+    if: inputs.mode == 'merge' && github.event_name == 'pull_request'
+    runs-on: inboxxhq-ci
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the OIDC proof ci-app-token trades for the release bot's key
+    steps:
+      - name: Checkout the central scripts
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .openapi-bundle-sync-central
+          sparse-checkout: scripts
+
+      - name: Mint a token whose merge starts main's CI
+        id: token
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: publish
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Merge the sync PR at the commit its checks passed on
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: python3 .openapi-bundle-sync-central/scripts/openapi_bundle_sync.py merge --repo "${REPO}"

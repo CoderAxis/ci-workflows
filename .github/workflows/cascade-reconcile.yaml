@@ -186,6 +186,21 @@ jobs:
           owner: ${{ inputs.catalog_owner }}
           extra-owners: ${{ inputs.consumer_owners }}
 
+      # Whether an app's frontend-core pin landed is answered from frontend-core's pull requests
+      # (scripts/frontend_core_pin.py), and the read App has no pull-request permission: its token
+      # gets 403 there. So the release bot, narrowed to reading that one repository: it can write
+      # nothing. A failed mint does not stop the plan; the planner then holds every pin that is off
+      # frontend-core's main as "cannot tell", which re-announces nothing it should not.
+      - name: Mint a frontend-core reader (commits and pull requests)
+        id: corereader
+        continue-on-error: true
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: publish
+          owner: coderaxis
+          repositories: frontend-core
+          permissions: contents:read pull_requests:read
+
       - name: Check out the artifact graph
         uses: actions/checkout@v4
         with:
@@ -210,6 +225,7 @@ jobs:
         id: plan
         env:
           TOKENS_FILE: ${{ steps.read.outputs.tokens-file }}
+          FRONTEND_CORE_TOKEN: ${{ steps.corereader.outputs.token }}
           ONLY: ${{ inputs.only }}
           FLUSH: ${{ inputs.flush }}
         run: |
@@ -311,15 +327,56 @@ jobs:
           path: consumer
           fetch-depth: 0
 
+      # WRITTEN AT THE NEWEST RELEASE. The plan read every module's newest tag once, at its start,
+      # and this job may run most of an hour later (max_parallel at a time). On 2026-12-25
+      # inboxxhq-auth-service's batch was planned at auth-core v0.36.1 and written at 08:23Z, after
+      # the service had merged v0.38.0, and the PR downgraded it. So the row is planned again
+      # here, against the newest tags now and the go.mod just checked out: every module moves to
+      # its newest release, one the consumer already has is dropped, and a row with nothing left
+      # opens nothing (scripts/cascade_reconcile.py `refresh`). A vulnerability fix carries no
+      # `sources` and is written as planned. bump-module-pin's guard still refuses any move at or
+      # below the go.mod, so a refresh that could not read a tag never writes a lower version.
+      - name: Check out the planner
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .reconcile-central
+          sparse-checkout: |
+            scripts
+
+      - name: Mint read tokens for the modules' newest tags
+        id: read
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: read
+          owner: ${{ inputs.catalog_owner }}
+          extra-owners: ${{ inputs.consumer_owners }}
+
+      - name: Move every pin to its newest release as of now
+        id: fresh
+        env:
+          ROW: ${{ toJSON(matrix) }}
+          TOKENS_FILE: ${{ steps.read.outputs.tokens-file }}
+        run: |
+          set -euo pipefail
+          tokens=()
+          if [[ -n "${TOKENS_FILE}" ]]; then tokens=(--tokens "${TOKENS_FILE}"); fi
+          out="$(python3 .reconcile-central/scripts/cascade_reconcile.py refresh \
+            --row "${ROW}" --gomod consumer/go.mod "${tokens[@]}")"
+          echo "${out}"
+          echo "${out}" >> "${GITHUB_OUTPUT}"
+
       - name: Bump every lagging pin and open the PR
+        if: steps.fresh.outputs.skip != 'true'
         uses: coderaxis/ci-workflows/bump-module-pin@v1
         with:
           target-repository: ${{ matrix.repository }}
           target-path: consumer
-          module: ${{ matrix.module }}
-          version: ${{ matrix.version }}
-          short: ${{ matrix.short }}
-          companions: ${{ matrix.companions }}
+          module: ${{ steps.fresh.outputs.module }}
+          version: ${{ steps.fresh.outputs.version }}
+          short: ${{ steps.fresh.outputs.short }}
+          companions: ${{ steps.fresh.outputs.companions }}
           token: ${{ steps.bottoken.outputs.token }}
           service: ${{ matrix.service }}
           repo-kind: ${{ matrix.kind }}
@@ -357,7 +414,9 @@ jobs:
           repositories: ${{ steps.t.outputs.repo }}
 
       # The same event content-fanout.yaml sends on every frontend-core push; the consumer's
-      # bump-core-modules workflow moves .frontend-core-ref, builds, and auto-merges when green.
+      # bump-core-modules workflow (frontend-core-bump.yaml) moves .frontend-core-ref, builds, and
+      # auto-merges when green. The plan lists only apps whose pin the tip CARRIES
+      # (scripts/frontend_core_pin.py): an app pinning a commit the tip lacks is held, not sent.
       - name: Dispatch frontend-core-updated at the current tip
         env:
           GH_TOKEN: ${{ steps.bottoken.outputs.token }}
