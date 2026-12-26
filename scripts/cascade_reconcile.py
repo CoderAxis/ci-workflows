@@ -57,6 +57,14 @@ the lowest fixed release on purpose, is written as planned. A newest tag that ca
 the planned version. bump-module-pin's guard then refuses any move at or below the go.mod, for
 every caller, so even a refresh that could not read anything never writes a lower version.
 
+FRONTENDS ARE RE-ANNOUNCED ONLY WHEN THE TIP CARRIES THEIR PIN. An app's `.frontend-core-ref` that
+differs from frontend-core's tip is not necessarily behind it: on 2026-12-24 inboxxhq-web-app pinned
+the head of an open frontend-core pull request its own change needed, and every pass re-announced
+a tip without it, so the app's bump workflow opened a revert each time (web-app #543 to #552). The
+tip is re-announced only when it contains the pin, or the merge of the pull request that carried it
+(scripts/frontend_core_pin.py); otherwise the app is listed as held, with the reason. The app's bump
+workflow (frontend-core-bump.yaml) asks the same question before it writes, for every sender.
+
 Inputs: --graph (artifact-graph.generated.json), --tokens (JSON {owner: token}, read scope),
 --policy (controls/release-cascade.yaml; without it every consumer is due at once, the cascade as
 it was before coalescing). Writes to --out: bumps.json (matrix rows), frontends.json, summary.md.
@@ -77,6 +85,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_cascade_policy as rcp  # noqa: E402  (one reader of controls/release-cascade.yaml)
+import frontend_core_pin as fcp  # noqa: E402  (whether a commit carries an app's pin)
 
 API = "https://api.github.com"
 SEMVER = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
@@ -263,6 +272,7 @@ def plan(graph: dict, api: Api, only: set[str], policy: rcp.Policy | None = None
         }
 
     bumps, drift, skipped, frontends, held, inflight_skipped = [], [], [], [], [], []
+    frontends_held: list[dict] = []
     for name, node in sorted(nodes.items()):
         if only and name not in only:
             continue
@@ -347,7 +357,10 @@ def plan(graph: dict, api: Api, only: set[str], policy: rcp.Policy | None = None
             note += f" Oldest pending release: `{mod['short']}` {tag}, published {when.isoformat()}."
         bumps.append(row(name, node, ref, batch, requires, "batch", note))
 
-    # Shared source consumed by checkout: compare each consumer's pinned commit with the tip.
+    # Shared source consumed by checkout: compare each consumer's pinned commit with the tip, and
+    # re-announce the tip only when it CARRIES that commit (scripts/frontend_core_pin.py). A pin
+    # that differs from the tip is not necessarily behind it: an app may pin an open frontend-core
+    # pull request its own change needs, and re-announcing the tip then opens a revert every pass.
     fc = nodes.get(FRONTEND_CORE)
     if fc and repo_of(fc) and (not only or only & set(consumers_map.get(FRONTEND_CORE) or [])):
         owner, repo = repo_of(fc)
@@ -363,12 +376,21 @@ def plan(graph: dict, api: Api, only: set[str], policy: rcp.Policy | None = None
             if not m:
                 skipped.append(f"{name}: .frontend-core-ref has no core_sha= line")
             elif m.group(1) != head:
-                frontends.append({"repository": f"{cref[0]}/{cref[1]}", "name": name,
-                                  "pinned": m.group(1), "sha": head})
+                try:
+                    ok, why = fcp.verdict(api, f"{owner}/{repo}", m.group(1), head)
+                except Exception as e:  # noqa: BLE001 - unreadable: hold, never announce blind
+                    ok, why = False, f"cannot tell whether the tip carries the pin ({e})"
+                if ok:
+                    frontends.append({"repository": f"{cref[0]}/{cref[1]}", "name": name,
+                                      "pinned": m.group(1), "sha": head})
+                else:
+                    frontends_held.append({"repository": f"{cref[0]}/{cref[1]}", "name": name,
+                                           "pinned": m.group(1), "sha": head, "why": why})
 
     bumps.sort(key=lambda b: (min(level_of.get(b["name"], 0), 99), b["repository"],
                               b["lane"] != "immediate"))
-    return {"bumps": bumps, "frontends": frontends, "drift": sorted(set(drift)),
+    return {"bumps": bumps, "frontends": frontends, "frontends_held": frontends_held,
+            "drift": sorted(set(drift)),
             "skipped": skipped, "modules": len(modules), "held": held,
             "inflight": inflight_skipped, "window_hours": policy.window_hours}
 
@@ -458,7 +480,8 @@ def summary(result: dict) -> str:
              f"Platform modules with a release: {result['modules']}. "
              f"Bumps to open now: {len(result['bumps'])} ({lanes.count('immediate')} immediate, "
              f"{lanes.count('batch')} batch). Held for coalescing: {len(held)}. "
-             f"Frontends behind: {len(result['frontends'])}.", ""]
+             f"Frontends behind: {len(result['frontends'])} "
+             f"({len(result.get('frontends_held') or [])} held: the tip does not carry their pin).", ""]
     if result["bumps"]:
         lines += ["| Consumer | Lane | Moves |", "| --- | --- | --- |"]
         lines += [f"| {b['repository']} | {b.get('lane', '')} | {'<br>'.join(b['moves'])} |"
@@ -477,6 +500,12 @@ def summary(result: dict) -> str:
     if result["frontends"]:
         lines += ["| Frontend | Pinned | Tip |", "| --- | --- | --- |"]
         lines += [f"| {f['repository']} | {f['pinned'][:8]} | {f['sha'][:8]} |" for f in result["frontends"]]
+        lines.append("")
+    if result.get("frontends_held"):
+        lines += ["### Frontends not re-announced: the tip does not carry their pin", "",
+                  "| Frontend | Pinned | Tip | Why |", "| --- | --- | --- | --- |"]
+        lines += [f"| {f['repository']} | {f['pinned'][:8]} | {f['sha'][:8]} | {f['why']} |"
+                  for f in result["frontends_held"]]
         lines.append("")
     if result["drift"]:
         lines += ["### Graph drift (the release fan-out cannot see these edges)", "",
@@ -522,7 +551,8 @@ def main() -> int:
         print(f"::warning::artifact graph drift: {d}; regenerate it with core-docs "
               "scripts/build_artifact_graph.py")
     print(f"{len(result['bumps'])} bumps to open, {len(result['held'])} consumers held for coalescing, "
-          f"{len(result['inflight'])} already in flight, {len(result['frontends'])} frontends behind, "
+          f"{len(result['inflight'])} already in flight, {len(result['frontends'])} frontends behind "
+          f"({len(result['frontends_held'])} held: the tip does not carry their pin), "
           f"{len(result['drift'])} graph drift, {len(result['skipped'])} skipped")
     return 0
 

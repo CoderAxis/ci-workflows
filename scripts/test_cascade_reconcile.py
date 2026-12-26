@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cascade_reconcile as cr  # noqa: E402
+from test_frontend_core_pin import FakeCore  # noqa: E402  (frontend-core as a commit graph)
 
 FAILS = 0
 
@@ -18,10 +19,13 @@ def expect(cond: bool, msg: str) -> None:
 
 
 class StubApi:
-    def __init__(self, files: dict[str, str], tags: dict[str, list[str]], heads: dict[str, str]):
-        self.files, self.tags, self.heads = files, tags, heads
+    def __init__(self, files: dict[str, str], tags: dict[str, list[str]], heads: dict[str, str],
+                 core: FakeCore | None = None):
+        self.files, self.tags, self.heads, self.core = files, tags, heads, core or FakeCore(CORE_DAG)
 
     def get(self, owner, path, raw=False):
+        if "/compare/" in path or ("/commits/" in path and path.endswith("/pulls")):
+            return self.core.get(owner, path, raw)
         parts = path.split("/")
         repo = parts[3]
         if "/git/matching-refs/tags/" in path:
@@ -83,6 +87,8 @@ FILES = {
 TAGS = {"contracts-go": ["v0.83.0", "v0.146.0", "v0.9.0", "not-a-tag"],
         "org-core": ["v0.40.0", "v0.46.0"], "org-core-postgres": ["v1.31.0", "v1.32.0"]}
 HEADS = {"frontend-core": "b" * 40}
+# frontend-core: a <- b (the tip). c is the head of an open pull request, branched from a.
+CORE_DAG = {"a" * 40: [], "b" * 40: ["a" * 40], "c" * 40: ["a" * 40]}
 
 
 def main() -> int:
@@ -115,6 +121,24 @@ def main() -> int:
     print("\ncascade reconcile: shared source pinned by commit")
     names = {f["name"] for f in r["frontends"]}
     expect(names == {"web-app"}, "only the frontend whose core_sha differs from the tip is re-announced")
+
+    expect(not r["frontends_held"], "a pin the tip contains is not held")
+
+    # 2026-12-24: inboxxhq-web-app pinned the head of the open frontend-core #207; every pass
+    # re-announced a tip without it and the app's bump opened a revert (web-app #543 to #552).
+    prs = {"c" * 40: [{"number": 207, "state": "open", "merged_at": None, "merge_commit_sha": None}]}
+    files = dict(FILES, **{"web-app/.frontend-core-ref": "core_repo=coderaxis/frontend-core\ncore_sha=" + "c" * 40 + "\n"})
+    held = cr.plan(GRAPH, StubApi(files, TAGS, HEADS, FakeCore(CORE_DAG, prs)), set())
+    expect(not held["frontends"], f"a tip that lacks the pinned open pull request is not re-announced: {held['frontends']}")
+    h = (held["frontends_held"] or [{}])[0]
+    expect(h.get("name") == "web-app" and "#207" in h.get("why", "") and h.get("pinned") == "c" * 40,
+           f"...it is held, with the reason: {h}")
+    md = cr.summary(held)
+    expect("Frontends not re-announced" in md and "#207" in md and "1 held" in md,
+           "...and the run summary lists it")
+    broken = cr.plan(GRAPH, StubApi(FILES, TAGS, HEADS, FakeCore(CORE_DAG, fail_on="/compare/")), set())
+    expect(not broken["frontends"] and "cannot tell" in (broken["frontends_held"] or [{}])[0].get("why", ""),
+           "a comparison that cannot be read holds the frontend instead of re-announcing blind")
 
     only = cr.plan(GRAPH, StubApi(FILES, TAGS, HEADS), {"org-bff"})
     expect([b["name"] for b in only["bumps"]] == ["org-bff"] and not only["frontends"],
