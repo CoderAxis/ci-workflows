@@ -323,6 +323,9 @@ for name, job in jobs.items():
 open_steps = {s.get("id"): s for s in jobs["open"]["steps"] if s.get("id")}
 expect(open_steps["write_token"]["if"] == "${{ !inputs.dry_run }}" and open_steps["read_token"]["if"] == "${{ inputs.dry_run }}",
        "a dry run never mints the release bot")
+checkout = [s for s in jobs["open"]["steps"] if s.get("with", {}).get("path") == "platform-contracts"][0]["with"]
+expect(checkout.get("ref") == "${{ !inputs.dry_run && 'main' || '' }}",
+       "a real sync checks out main, never the caller's event ref (a PR's tree)")
 publish = [s for s in jobs["merge"]["steps"] if s.get("id") == "token"][0]["with"]
 expect(publish["owner"] == "${{ github.repository_owner }}" and publish["repositories"] == "${{ github.event.repository.name }}",
        "merge mints for the calling repository alone")
