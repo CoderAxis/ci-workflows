@@ -147,10 +147,15 @@ jobs:
           path: inboxxhq-api-contracts
           persist-credentials: false
 
+      # A real sync always copies onto main. Left to its default, checkout takes the caller's own
+      # event ref whenever the caller IS the contracts repository, so a call from one of its pull
+      # requests would push that PR's tree as the sync. A dry run keeps the default on purpose: from
+      # a pull request it previews what the sync would commit if that PR's tree were main.
       - name: Checkout the bundle's repository
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.contracts_repo }}
+          ref: ${{ !inputs.dry_run && 'main' || '' }}
           token: ${{ steps.write_token.outputs.token || steps.read_token.outputs.token }}
           path: platform-contracts
 
