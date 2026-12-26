@@ -1056,6 +1056,13 @@ jobs:
       - name: Cascade reconcile planner tests
         run: python3 scripts/test_cascade_reconcile.py
 
+      # An app's .frontend-core-ref moves only to a frontend-core commit that carries it (contains
+      # it, or the merge of the pull request that carried it). 2026-12-24: web-app pinned an open
+      # frontend-core pull request and every re-announced tip opened a revert. The guard, the
+      # stale bump-PR sweep and frontend-core-bump.yaml's wiring, against a fake GitHub.
+      - name: frontend-core pin guard (never backwards, stale bumps closed)
+        run: python3 scripts/test_frontend_core_pin.py
+
       - name: Vulnerability reconcile planner tests
         run: python3 scripts/test_vuln_reconcile.py
 

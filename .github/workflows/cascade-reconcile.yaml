@@ -398,7 +398,9 @@ jobs:
           repositories: ${{ steps.t.outputs.repo }}
 
       # The same event content-fanout.yaml sends on every frontend-core push; the consumer's
-      # bump-core-modules workflow moves .frontend-core-ref, builds, and auto-merges when green.
+      # bump-core-modules workflow (frontend-core-bump.yaml) moves .frontend-core-ref, builds, and
+      # auto-merges when green. The plan lists only apps whose pin the tip CARRIES
+      # (scripts/frontend_core_pin.py): an app pinning a commit the tip lacks is held, not sent.
       - name: Dispatch frontend-core-updated at the current tip
         env:
           GH_TOKEN: ${{ steps.bottoken.outputs.token }}
