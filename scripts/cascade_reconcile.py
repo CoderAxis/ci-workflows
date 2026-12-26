@@ -64,6 +64,9 @@ a tip without it, so the app's bump workflow opened a revert each time (web-app 
 tip is re-announced only when it contains the pin, or the merge of the pull request that carried it
 (scripts/frontend_core_pin.py); otherwise the app is listed as held, with the reason. The app's bump
 workflow (frontend-core-bump.yaml) asks the same question before it writes, for every sender.
+Finding that pull request needs frontend-core's pull requests, which the read scope cannot see, so
+the question is asked with FRONTEND_CORE_TOKEN (the release bot narrowed to reading frontend-core);
+without it a pin that is off main is held as "cannot tell", never announced.
 
 Inputs: --graph (artifact-graph.generated.json), --tokens (JSON {owner: token}, read scope),
 --policy (controls/release-cascade.yaml; without it every consumer is due at once, the cascade as
@@ -74,6 +77,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -218,7 +222,9 @@ def direct_requires(gomod: str) -> dict[str, str]:
 
 def plan(graph: dict, api: Api, only: set[str], policy: rcp.Policy | None = None,
          now: datetime | None = None, fresh: timedelta = timedelta(hours=24),
-         flush: bool = False) -> dict:
+         flush: bool = False, core_api=None) -> dict:
+    """core_api: what reads frontend-core's commits AND pull requests for the carry check; `api`
+    when None (the read scope, which sees no pull requests: a pin off main is then held)."""
     policy = policy or rcp.LEGACY
     now = now or datetime.now(timezone.utc)
     window = timedelta(hours=policy.window_hours)
@@ -377,7 +383,7 @@ def plan(graph: dict, api: Api, only: set[str], policy: rcp.Policy | None = None
                 skipped.append(f"{name}: .frontend-core-ref has no core_sha= line")
             elif m.group(1) != head:
                 try:
-                    ok, why = fcp.verdict(api, f"{owner}/{repo}", m.group(1), head)
+                    ok, why = fcp.verdict(core_api or api, f"{owner}/{repo}", m.group(1), head)
                 except Exception as e:  # noqa: BLE001 - unreadable: hold, never announce blind
                     ok, why = False, f"cannot tell whether the tip carries the pin ({e})"
                 if ok:
@@ -516,6 +522,21 @@ def summary(result: dict) -> str:
     return "\n".join(lines)
 
 
+def core_api_from_env(graph: dict):
+    """The frontend-core reader from FRONTEND_CORE_TOKEN, keyed to the graph's frontend-core owner.
+
+    None when either is missing: the carry check then runs on the read scope and holds every pin that
+    is off main as "cannot tell", which is safe and says why."""
+    token = os.environ.get("FRONTEND_CORE_TOKEN", "")
+    owner = (((graph.get("nodes") or {}).get(FRONTEND_CORE) or {}).get("repository") or {}).get(
+        "organization", "")
+    if not token:
+        print("::warning::FRONTEND_CORE_TOKEN is not set, so frontend-core's pull requests cannot be "
+              "read: an app pinned off frontend-core's main is held, never re-announced")
+        return None
+    return fcp.Api({owner: token}) if owner else None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--graph", type=Path, required=True)
@@ -540,7 +561,8 @@ def main() -> int:
     graph = json.loads(args.graph.read_text())
     api = Api(json.loads(args.tokens.read_text()))
     result = plan(graph, api, set(args.only.split()), policy=policy,
-                  fresh=timedelta(hours=args.fresh_hours), flush=args.flush)
+                  fresh=timedelta(hours=args.fresh_hours), flush=args.flush,
+                  core_api=core_api_from_env(graph))
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "bumps.json").write_text(json.dumps(result["bumps"], separators=(",", ":")))
     (args.out / "frontends.json").write_text(json.dumps(result["frontends"], separators=(",", ":")))

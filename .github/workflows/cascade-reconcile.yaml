@@ -186,6 +186,21 @@ jobs:
           owner: ${{ inputs.catalog_owner }}
           extra-owners: ${{ inputs.consumer_owners }}
 
+      # Whether an app's frontend-core pin landed is answered from frontend-core's pull requests
+      # (scripts/frontend_core_pin.py), and the read App has no pull-request permission: its token
+      # gets 403 there. So the release bot, narrowed to reading that one repository: it can write
+      # nothing. A failed mint does not stop the plan; the planner then holds every pin that is off
+      # frontend-core's main as "cannot tell", which re-announces nothing it should not.
+      - name: Mint a frontend-core reader (commits and pull requests)
+        id: corereader
+        continue-on-error: true
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: publish
+          owner: coderaxis
+          repositories: frontend-core
+          permissions: contents:read pull_requests:read
+
       - name: Check out the artifact graph
         uses: actions/checkout@v4
         with:
@@ -210,6 +225,7 @@ jobs:
         id: plan
         env:
           TOKENS_FILE: ${{ steps.read.outputs.tokens-file }}
+          FRONTEND_CORE_TOKEN: ${{ steps.corereader.outputs.token }}
           ONLY: ${{ inputs.only }}
           FLUSH: ${{ inputs.flush }}
         run: |

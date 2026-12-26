@@ -140,6 +140,37 @@ def main() -> int:
     expect(not broken["frontends"] and "cannot tell" in (broken["frontends_held"] or [{}])[0].get("why", ""),
            "a comparison that cannot be read holds the frontend instead of re-announcing blind")
 
+    # 2026-12-26, the first live run: the read scope (coderaxis-module-reader) can compare commits
+    # but has no pull-request permission, so finding #207 got 403 and every off-main pin was held
+    # as "cannot tell", including one whose pull request had merged. The pull request is read with
+    # core_api, the release bot narrowed to reading frontend-core.
+    read_scope = StubApi(files, TAGS, HEADS, FakeCore(CORE_DAG, prs, fail_on="/pulls"))
+    blind = cr.plan(GRAPH, read_scope, set())
+    expect(not blind["frontends"] and "cannot tell" in (blind["frontends_held"] or [{}])[0].get("why", ""),
+           "with the read scope alone, an off-main pin is held as 'cannot tell'")
+    seen = cr.plan(GRAPH, read_scope, set(), core_api=FakeCore(CORE_DAG, prs))
+    expect("#207" in (seen["frontends_held"] or [{}])[0].get("why", "") and not seen["frontends"],
+           "with core_api, the same pin is held because #207 is open")
+    landed = {"c" * 40: [{"number": 207, "state": "closed", "merged_at": "2026-12-27T00:00:00Z",
+                          "merge_commit_sha": "b" * 40}]}
+    moved = cr.plan(GRAPH, read_scope, set(), core_api=FakeCore(CORE_DAG, landed))
+    expect([f["name"] for f in moved["frontends"]] == ["web-app"] and not moved["frontends_held"],
+           f"once #207 squash-merges, the tip that contains its merge is re-announced: {moved['frontends']}")
+
+    import os
+    saved = os.environ.pop("FRONTEND_CORE_TOKEN", None)
+    try:
+        expect(cr.core_api_from_env(GRAPH) is None, "no FRONTEND_CORE_TOKEN: no reader, the read scope holds")
+        os.environ["FRONTEND_CORE_TOKEN"] = "t0ken"
+        capi = cr.core_api_from_env(GRAPH)
+        expect(capi is not None and capi.tokens == {"coderaxis": "t0ken"},
+               "the token is keyed to the graph's frontend-core owner")
+        expect(cr.core_api_from_env({"nodes": {}}) is None, "a graph with no frontend-core needs no reader")
+    finally:
+        os.environ.pop("FRONTEND_CORE_TOKEN", None)
+        if saved is not None:
+            os.environ["FRONTEND_CORE_TOKEN"] = saved
+
     only = cr.plan(GRAPH, StubApi(FILES, TAGS, HEADS), {"org-bff"})
     expect([b["name"] for b in only["bumps"]] == ["org-bff"] and not only["frontends"],
            "--only limits the run to the named consumers")
@@ -263,6 +294,23 @@ def workflow_tests() -> None:
     expect(bump.get("if") == "steps.fresh.outputs.skip != 'true'", "a row with nothing left opens nothing")
     expect(wf["jobs"]["bump"]["permissions"] == {"contents": "read", "id-token": "write"},
            "the bump job's permissions are unchanged")
+
+    print("\ncascade reconcile workflow: the planner reads frontend-core's pull requests")
+    psteps = wf["jobs"]["plan"]["steps"]
+    pnames = [st.get("name") for st in psteps]
+    reader = next(st for st in psteps if st.get("id") == "corereader")
+    run = next(st for st in psteps if st.get("id") == "plan")
+    expect(reader.get("uses") == "coderaxis/ci-workflows/ci-app-token@v1"
+           and reader["with"].get("scope") == "publish"
+           and reader["with"].get("owner") == "coderaxis" and reader["with"].get("repositories") == "frontend-core",
+           f"the release bot, for frontend-core alone (the read App has no pull-request permission): {reader['with']}")
+    expect(reader["with"].get("permissions") == "contents:read pull_requests:read",
+           "narrowed to reading: the token can write nothing")
+    expect(reader.get("continue-on-error") is True,
+           "a failed mint never stops the plan; the planner holds off-main pins instead")
+    expect(run["env"].get("FRONTEND_CORE_TOKEN") == "${{ steps.corereader.outputs.token }}"
+           and pnames.index(reader["name"]) < pnames.index(run["name"]),
+           "minted before the plan and handed to it")
 
 
 if __name__ == "__main__":

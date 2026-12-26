@@ -61,6 +61,14 @@ inputs:
       the App's install.
     required: false
     default: ""
+  permissions:
+    description: >-
+      Optional `name:level` pairs (GitHub App permission names, space- or comma-separated, e.g.
+      `contents:read pull_requests:read`) to narrow the token to. Omit for everything the App
+      holds. GitHub refuses a permission the App lacks, so this can only take away: a job that
+      needs one read of an App whose other rights it must not hold asks for exactly that read.
+    required: false
+    default: ""
   configure-git:
     description: >-
       When true, rewrite github.com/<owner>/ URLs to carry the token so `go mod
@@ -96,6 +104,7 @@ runs:
         OWNER: ${{ inputs.owner }}
         EXTRA_OWNERS: ${{ inputs.extra-owners }}
         REPOSITORIES: ${{ inputs.repositories }}
+        PERMISSIONS: ${{ inputs.permissions }}
         AWS_REGION: ${{ inputs.aws-region }}
         AWS_DEFAULT_REGION: ${{ inputs.aws-region }}
       run: |
@@ -307,6 +316,16 @@ runs:
         repos = [r.split("/")[-1] for r in os.environ.get("REPOSITORIES", "").replace(",", " ").split()]
         if repos:
             body["repositories"] = repos
+        # Narrowed to the permissions the caller named. GitHub answers 422 for one the App
+        # lacks, so a typo fails the mint rather than silently minting the App's full set.
+        perms_wanted = {}
+        for pair in os.environ.get("PERMISSIONS", "").replace(",", " ").split():
+            name, _, level = pair.partition(":")
+            if not name or level not in ("read", "write", "admin"):
+                fail(f"permissions: '{pair}' is not name:read, name:write or name:admin")
+            perms_wanted[name] = level
+        if perms_wanted:
+            body["permissions"] = perms_wanted
 
         def mint(for_owner):
             install_id = installs.get(for_owner.lower())

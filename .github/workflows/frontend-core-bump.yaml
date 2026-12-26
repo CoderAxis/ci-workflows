@@ -33,10 +33,12 @@ name: frontend-core bump (reusable)
 # an unverified frontend-core commit into dev. The PR makes the app's own CI (its production build
 # and unit gate) the gate on the upgrade; auto-merge carries it to dev once that CI is green.
 #
-# TOKENS. frontend-core is private, so the guard reads it with a read token minted from this job's
-# own OIDC identity (ci-app-token; the read role admits every central workflow at v1 for a main-branch
-# run). Writing the app's pull requests uses the app's release-bot App secrets, forwarded by the
-# caller, as the copied workflow did; the publish role admits only the listed publishing workflows.
+# TOKENS. Both come from the release-bot App secrets the caller forwards (the publish role behind
+# ci-app-token admits only the listed publishing workflows). frontend-core is private, and whether a
+# pin landed is answered from its pull requests, which the read scope (coderaxis-module-reader) cannot
+# see: its token got 403 there on the first live run. So the guard and the sweep read frontend-core
+# with the bot narrowed to contents:read and pull_requests:read on that one repository, and a second
+# token, for this app only, writes the pull request.
 #
 # Caller (.github/workflows/frontend-core-bump.yaml in the app):
 #
@@ -52,7 +54,6 @@ name: frontend-core bump (reusable)
 #     bump:
 #       permissions:
 #         contents: read
-#         id-token: write
 #       uses: coderaxis/ci-workflows/.github/workflows/frontend-core-bump.yaml@v1
 #       with:
 #         sha: ${{ github.event.client_payload.sha || inputs.sha }}
@@ -94,7 +95,6 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Check out the app
         uses: actions/checkout@v4
@@ -129,13 +129,16 @@ jobs:
             echo "current=${CURRENT}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Mint a frontend-core read token
+      - name: Mint a frontend-core reader (commits and pull requests, nothing else)
         id: coretoken
-        uses: coderaxis/ci-workflows/ci-app-token@v1
+        uses: actions/create-github-app-token@v1
         with:
-          scope: read
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
           owner: ${{ steps.pin.outputs.core_owner }}
           repositories: ${{ steps.pin.outputs.core_name }}
+          permission-contents: read
+          permission-pull-requests: read
 
       - name: Resolve the requested commit
         id: target
