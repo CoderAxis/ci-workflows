@@ -160,6 +160,17 @@
       "service": null,
       "type": "shared-library"
     },
+    "fixture-template-service": {
+      "module_path": null,
+      "name": "fixture-template-service",
+      "repository": {
+        "github_id": 900000008,
+        "name": "fixture-template-service",
+        "organization": "coderaxis"
+      },
+      "service": null,
+      "type": "template"
+    },
     "inboxxhq-fixture-adapter-service": {
       "module_path": null,
       "name": "inboxxhq-fixture-adapter-service",
@@ -186,7 +197,8 @@
   "not_checked_out": [],
   "release_order": [
     [
-      "fixture-shared"
+      "fixture-shared",
+      "fixture-template-service"
     ],
     [
       "fixture-core",
@@ -202,16 +214,17 @@
     ]
   ],
   "summary": {
-    "artifacts": 9,
+    "artifacts": 10,
     "by_type": {
       "core": 3,
       "deployable": 2,
       "schema": 3,
-      "shared-library": 1
+      "shared-library": 1,
+      "template": 1
     },
     "depth": 4,
     "edges": 13,
-    "observed_repositories": 9,
+    "observed_repositories": 10,
     "unorderable": 2
   },
   "unorderable": [

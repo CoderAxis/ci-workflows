@@ -1,0 +1,24 @@
+name: fixture-template-service
+type: template
+template_of: deployable
+
+# Stands in for client-skeleton-service: the repository every new deployable is cut from. It has a
+# deployable's shape and runs central CI in that shape, but it is copied rather than required and
+# never delivered, so it has no module path, no image and no version. Its graph node has no edges,
+# so adding it moves nothing the other assertions in this suite measure.
+repository:
+  provider: github
+  organization: coderaxis
+  name: fixture-template-service
+  github_id: 900000008
+  defaultBranch: main
+
+owner: platform-architecture
+
+runtime:
+  language: go
+
+release:
+  mode: none
+  cascade: false
+  reason: a template is copied into new repositories, never pinned, so there is nothing to cascade

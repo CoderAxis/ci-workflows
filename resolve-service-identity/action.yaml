@@ -57,12 +57,17 @@ outputs:
     description: "Owning domain team."
     value: ${{ steps.resolve.outputs.owner }}
   deployable:
-    description: "True for a service/gateway/bff repo; false for a core or schema module."
+    description: >-
+      True for a service/gateway/bff repo; false for a core, schema or shared-library module and
+      for a template, which is checked in a deployable's shape but never built, pinned or deployed.
     value: ${{ steps.resolve.outputs.deployable }}
   repo_kind:
     description: >-
-      Which of a service's three repositories this is: deployable | core | schema. They are three
-      different shapes, so gates that inspect repo layout must switch on this.
+      What this repository is: deployable | core | schema, the three repositories of a service,
+      or shared-library | template, the artifacts no service entry describes. A template (the
+      repository new deployables are cut from) is checked in the shape of its catalog
+      template_of and delivers nothing. They are different shapes, so gates that inspect repo
+      layout must switch on this, and fail on a kind they do not name.
     value: ${{ steps.resolve.outputs.repo_kind }}
   owns_database:
     description: "True when the service owns a Postgres schema."
@@ -94,7 +99,7 @@ outputs:
     description: "Dockerfile capability set from the platform's capability matrix."
     value: ${{ steps.resolve.outputs.capabilities }}
   module_path:
-    description: "Go module path for a core or schema repo; empty for a deployable."
+    description: "Go module path for a core, schema or shared-library repo; empty for a deployable or a template."
     value: ${{ steps.resolve.outputs.module_path }}
   upstream_module:
     description: >-

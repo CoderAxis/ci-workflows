@@ -700,7 +700,9 @@ jobs:
       # Dockerfile standard holds every image to the same file (DS-0019).
       #
       # Libraries only. A deployable's own packages are compiled at this level by its image build,
-      # and its dependencies by this step in their own repositories.
+      # and its dependencies by this step in their own repositories. A template runs it too: it
+      # builds no image, so this step is the only thing holding it to the level every service cut
+      # from it will compile at.
       - name: Module compiles at the image language level
         if: needs.resolve.outputs.repo_kind != 'deployable'
         shell: bash
@@ -716,6 +718,8 @@ jobs:
       #
       # Libraries only. A deployable's container tests live in tests/integration and belong to the
       # integration job, so for a deployable this step is skipped and the run below is unchanged.
+      # A template takes this path, not the deployable's: the integration job is deployable-only
+      # (see there), so a template's container tests run in docker-tests or nowhere.
       - name: Find the tests that need Docker
         id: docker
         if: needs.resolve.outputs.repo_kind != 'deployable'
@@ -1217,7 +1221,10 @@ jobs:
           # intersection of what that kind actually has across the fleet, so it asserts a real
           # standard instead of being a permanently red gate people learn to ignore.
           case "${REPO_KIND}" in
-            deployable)
+            # A template is held to the shape of what is cut from it, not to a shape of its own:
+            # every file it lacks is a file each new service starts without. The resolver accepts
+            # only `template_of: deployable`, so this is the one templated shape there is.
+            deployable|template)
               files="README.md Makefile go.mod Dockerfile service.contract.yaml"
               dirs="cmd internal scripts tests docs"
               targets="build run clean test lint fmt ci" ;;
@@ -1440,6 +1447,9 @@ jobs:
             # fan-out triggers from.
             shared-library) required="${required} ${wf}/release.yaml" ;;
             deployable) ;;
+            # Publishes nothing either: no version, no image, no pin. ci.yaml is its whole surface,
+            # which is also the surface every service cut from it starts with.
+            template) ;;
             *) echo "::error::repo_kind=${REPO_KIND} has no defined lane set"; exit 1 ;;
           esac
 
@@ -1986,6 +1996,11 @@ jobs:
   # integration tests the way to pass the integration gate. Here the catalog decides who owes
   # coverage, so an empty tests/integration directory is a failure for a service that owns data
   # rather than a silent skip.
+  #
+  # Not for a template. What a service owes here is decided by its catalog entry's database and
+  # events, and a template's artifact entry declares neither, so the template's own
+  # tests/integration is a placeholder each service replaces with its real suite. Any of its
+  # packages that start containers are found by Build and test and run in docker-tests instead.
   integration:
     name: Integration tests
     needs: [resolve, docs-only, tree-verified]
@@ -2190,7 +2205,8 @@ jobs:
   #
   # Off unless that list is non-empty, and a job skipped by `if:` takes no runner, so a repository
   # without such a test is billed nothing. Libraries only: a deployable's container tests live in
-  # tests/integration and are the integration job's, and its Build and test is unchanged.
+  # tests/integration and are the integration job's, and its Build and test is unchanged. A
+  # template counts as a library here, because the integration job does not run for it.
   #
   # After Build and test rather than beside it, because the list is its output. It also means a
   # run that is already red on a unit test does not pay for a hosted runner on top.
@@ -3310,7 +3326,9 @@ jobs:
           # The kind is passed rather than inferred. check_service_docs.py otherwise reads it off
           # a `*-core` name suffix, which silently graded edge-gateway-foundation - a shared
           # library - against the 119-item deployable tree, demanding runbooks, SLOs and on-call
-          # procedures for a package with no runtime.
+          # procedures for a package with no runtime. A template is graded on that full tree, and
+          # should be: the script gives the lean profile only to core and shared-library, and every
+          # document a template lacks is one each service cut from it starts without.
           python3 core-docs/scripts/check_service_docs.py \
             --service-dir "${{ github.event.repository.name || 'service' }}" \
             --repo-kind "${{ needs.resolve.outputs.repo_kind }}"
@@ -3383,7 +3401,9 @@ jobs:
   # ── artifact ────────────────────────────────────────────────────────────────────────────────
   # Only on trunk, only for a deployable, and only once every gate above is green. The service
   # name comes from the catalog, not from the repo. This job ends at the GitOps digest pin —
-  # Argo CD reconciles from there, so nothing below this line touches a cluster.
+  # Argo CD reconciles from there, so nothing below this line touches a cluster. A template is
+  # never `deployable` (resolve_service_identity.py), so it never reaches this job, and
+  # deploy-reusable.yaml refuses it again if it is ever called directly.
   artifact:
     name: Canonical build and GitOps pin
     # `contract` joins this list for two reasons. It carries the version the registry allocated,
@@ -3409,8 +3429,9 @@ jobs:
     # skips a service that owns no tests/e2e/docker-compose.yaml; a job that does not run reports
     # `skipped`, which the failure check below tolerates. So this blocks the services that have a
     # suite and are failing it, which is the entire point, and changes nothing for the rest.
-    # `docker-tests` runs only for libraries, which this job never deploys, so here it is always
-    # `skipped`; it is listed so that a gate which one day applies to a deployable cannot be missed.
+    # `docker-tests` runs only for libraries and templates, neither of which this job deploys, so
+    # here it is always `skipped`; it is listed so that a gate which one day applies to a
+    # deployable cannot be missed.
     #
     # `dependency-review` is deliberately NOT here, and its absence is not the same defect. It
     # runs only on `pull_request` while this job runs only on `push`, so on every run where
