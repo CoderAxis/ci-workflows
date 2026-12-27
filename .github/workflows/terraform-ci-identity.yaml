@@ -92,22 +92,6 @@ jobs:
             --fail-on "${{ inputs.fail_on }}" \
             | tee ci-identity.log
 
-      - name: Machine-readable report
-        if: always()
-        env:
-          ROOTS: ${{ inputs.roots }}
-        run: |
-          set -euo pipefail
-          args=()
-          while IFS= read -r root; do
-            [[ -n "$root" ]] && args+=("$root")
-          done <<< "$ROOTS"
-          python3 .ci-identity-tools/scripts/check-ci-identity.py \
-            "${args[@]}" \
-            --controls .ci-identity-tools/controls/ci-identity.yaml \
-            --fail-on "${{ inputs.fail_on }}" \
-            --format json > ci-identity-report.json || true
-
       - name: Summarise
         if: always()
         run: |
@@ -123,11 +107,3 @@ jobs:
             cat ci-identity.log 2>/dev/null || echo '(no output — the check did not run)'
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Upload report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-identity-report
-          path: ci-identity-report.json
-          if-no-files-found: ignore

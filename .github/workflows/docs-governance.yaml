@@ -124,8 +124,7 @@ jobs:
             --controls .docs-governance-tools/controls/docs-governance.yaml \
             --fail-on "${{ inputs.fail_on }}" \
             --grace "${{ inputs.grace }}" \
-            "${args[@]}" \
-            --report docs-governance-report.json
+            "${args[@]}"
 
       - name: Validate & drift-check the machine-readable catalog (DOC-0010, delegated to the repo domain builder)
         shell: bash
@@ -222,11 +221,3 @@ jobs:
           fi
           npx -y cspell@8 lint --config "$config" --no-progress --relative \
             "${{ inputs.docs_root }}/**/*.md"
-
-      - name: Upload docs-governance report (machine-readable)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: docs-governance-report
-          path: docs-governance-report.json
-          if-no-files-found: warn

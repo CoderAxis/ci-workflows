@@ -418,8 +418,7 @@ jobs:
         run: |
           python3 scripts/check-service-ports.py \
             --workspace "${GITHUB_WORKSPACE}" \
-            --fail-on "${{ inputs.fail_on }}" \
-            --report "${RUNNER_TEMP}/service-ports.json"
+            --fail-on "${{ inputs.fail_on }}"
 
       - name: Port report (summary)
         if: always()
@@ -441,11 +440,3 @@ jobs:
           _and ARCH-0010 in `inboxxhq-architecture-check`._
           SUMMARY
           } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Upload the port report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: service-ports-report
-          path: ${{ runner.temp }}/service-ports.json
-          if-no-files-found: ignore

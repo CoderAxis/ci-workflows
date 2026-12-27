@@ -84,13 +84,4 @@ jobs:
             --capabilities "${{ inputs.capabilities }}" \
             --repository "${{ github.repository }}" \
             --controls .dockerfile-standard-tools/controls/dockerfile-standard.yaml \
-            --fail-on "${{ inputs.fail_on }}" \
-            --report dockerfile-standard-report.json
-
-      - name: Upload dockerfile-standard report (machine-readable)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: dockerfile-standard-report
-          path: dockerfile-standard-report.json
-          if-no-files-found: warn
+            --fail-on "${{ inputs.fail_on }}"

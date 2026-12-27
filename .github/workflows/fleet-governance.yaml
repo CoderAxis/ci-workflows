@@ -737,6 +737,8 @@ jobs:
 
       - name: Upload the requirement-chain artifact this fleet yields
         if: ${{ !cancelled() && steps.chain-artifact.outputs.produced == 'true' }}
+        # A copy for a person. The check above has read the committed one and decided.
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: requirement-chain
