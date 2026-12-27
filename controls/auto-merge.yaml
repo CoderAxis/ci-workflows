@@ -116,6 +116,7 @@ groups:
       - device-core-postgres
       - e2ee-core
       - event-gateway-core
+      - frontend-core # a merge reaches the web apps as a pin bump PR
       - identity-core
       - identity-core-postgres
       - ledger-core
