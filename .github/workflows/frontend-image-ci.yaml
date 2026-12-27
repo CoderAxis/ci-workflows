@@ -57,10 +57,10 @@ on:
         default: v1
       runs_on:
         description: >-
-          A GitHub-hosted runner by default, NOT the self-hosted inboxxhq-deploy
-          ARC pods: those carry the docker CLI without a daemon, because real
-          deploys offload image builds to CodeBuild, and they lack the outbound
-          access needed to clone the private dependencies.
+          The build needs a Docker daemon. A client whose CI runs on its own host
+          passes the label of the slots that have one (inboxxhq-ci-docker); the
+          other self-hosted slots carry the docker CLI without a daemon. The default
+          is a GitHub-hosted runner, for a caller that has no such slots.
         required: false
         type: string
         default: ubuntu-latest

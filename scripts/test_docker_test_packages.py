@@ -330,10 +330,10 @@ def test_build_test_publishes_the_list_from_its_detection_step() -> None:
            "the coverage run must read the detection step's list")
 
 
-def test_the_docker_tests_job_is_hosted_and_library_only() -> None:
+def test_the_docker_tests_job_has_a_daemon_and_is_library_only() -> None:
     job = jobs()["docker-tests"]
-    expect(job.get("runs-on") == "ubuntu-latest",
-           "docker-tests needs a Docker daemon, which only GitHub-hosted runners have")
+    expect(job.get("runs-on") == "inboxxhq-ci-docker",
+           "docker-tests needs a Docker daemon, which only the Docker pool's slots have")
     expect("build-test" in _needs(job), "docker-tests reads build-test's output")
     cond = " ".join(str(job.get("if", "")).split())
     expect("needs.build-test.outputs.docker_packages != ''" in cond,

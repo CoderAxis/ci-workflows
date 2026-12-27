@@ -736,7 +736,7 @@ jobs:
           if [[ -n "${packages}" ]]; then
             read -r -a listed <<<"${packages}"
             {
-              echo "Tests that start containers run in **Docker-backed tests** on a GitHub-hosted runner;"
+              echo "Tests that start containers run in **Docker-backed tests** on the Docker pool;"
               echo "this job runs these packages without the integration tag:"
               printf -- '- %s\n' "${listed[@]}"
             } >> "${GITHUB_STEP_SUMMARY}"
@@ -887,7 +887,7 @@ jobs:
             done
             if [[ ${#stray[@]} -gt 0 ]]; then
               echo "::error::tests in ${stray[*]} start containers without the integration build tag, and this pool has no Docker."
-              echo "::error::Put them behind //go:build integration and the Docker-backed tests job runs them on a hosted runner."
+              echo "::error::Put them behind //go:build integration and the Docker-backed tests job runs them where there is a Docker daemon."
               exit 1
             fi
 
@@ -2017,18 +2017,17 @@ jobs:
       && needs.tree-verified.outputs.verified != 'true'
       && needs.resolve.outputs.repo_kind == 'deployable'
       && needs.resolve.outputs.language == 'go'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: inboxxhq-ci-docker
+    timeout-minutes: 90 # x2 for the shared CI host (was 45 on GitHub-hosted)
     permissions:
       contents: read
       id-token: write
     services:
       postgres:
-        # docker.io, not public.ecr.aws, on purpose. This job runs on a GitHub-hosted runner, and
-        # GitHub does not apply Docker Hub's rate limit to public-image pulls from hosted runners.
-        # ECR Public caps anonymous pulls at 500 GB a month, hosted runners share egress addresses,
-        # and on 2026-10-12 jobs died in "Initialize containers" with "toomanyrequests: Data limit
-        # exceeded" before a test ran. Both registries serve the same digest for this tag.
+        # docker.io, not public.ecr.aws, on purpose: the Docker pool's daemons pull Docker Hub through
+        # the CI host's read-through mirror, so a run costs no pull there. ECR Public has no such
+        # mirror and caps anonymous pulls at 500 GB a month per address, which every slot shares.
+        # Both registries serve the same digest for this tag.
         #
         # pgvector's image, not the stock one: it is postgres:18 with the vector extension
         # installed, which is what the managed databases these services run on offer. On the stock
@@ -2036,8 +2035,8 @@ jobs:
         # is pinned; the Postgres minor floats as it did on postgres:18. The pool lanes get the same
         # two packages from the runner image (test-postgres action).
         #
-        # Still hosted, unlike Build and test: this job also starts Redpanda with `docker run` for
-        # every service that has events, and the pools run no Docker daemon.
+        # On the Docker pool, unlike Build and test: this job also starts Redpanda with `docker run`
+        # for every service that has events, and the shared slots run no Docker daemon.
         image: docker.io/pgvector/pgvector:0.8.7-pg18
         env:
           POSTGRES_USER: postgres
@@ -2200,24 +2199,25 @@ jobs:
           key: ${{ steps.gocache.outputs.key }}
 
   # ── Docker-backed tests ─────────────────────────────────────────────────────────────────────
-  # The tests of a library that start their own containers, on a GitHub-hosted runner because they
-  # need a Docker daemon and the pools run none. Until 2026-10-31 they ran inside Build and test on
+  # The tests of a library that start their own containers, on the Docker pool (inboxxhq-infra
+  # hosts/envs/ci/ci-runners.yaml) because the shared slots run no Docker daemon. Until 2026-10-31
+  # they ran inside Build and test on
   # ubuntu-latest; when that job moved to the pool they failed there on every run instead.
   #
   # Only those tests. Build and test keeps `-tags integration` on the pool for everything else,
   # because the integration tests of the *-core-postgres repos need only Postgres, which the pool
-  # gives them: moving every integration-tagged test here would bill hosted minutes for tests that
+  # gives them: moving every integration-tagged test here would hold the few Docker slots for tests that
   # pass where they are. Build and test finds the packages from each test binary's import graph
   # (scripts/docker-test-packages.sh), runs them without the tag so their unit tests still count
   # toward coverage, and hands the list to this job, which runs them with it.
   #
   # Off unless that list is non-empty, and a job skipped by `if:` takes no runner, so a repository
-  # without such a test is billed nothing. Libraries only: a deployable's container tests live in
+  # without such a test costs nothing. Libraries only: a deployable's container tests live in
   # tests/integration and are the integration job's, and its Build and test is unchanged. A
   # template counts as a library here, because the integration job does not run for it.
   #
   # After Build and test rather than beside it, because the list is its output. It also means a
-  # run that is already red on a unit test does not pay for a hosted runner on top.
+  # run that is already red on a unit test does not hold a Docker slot on top.
   docker-tests:
     name: Docker-backed tests
     needs: [resolve, docs-only, build-test, tree-verified]
@@ -2227,8 +2227,8 @@ jobs:
       && needs.resolve.outputs.language == 'go'
       && needs.resolve.outputs.repo_kind != 'deployable'
       && needs.build-test.outputs.docker_packages != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: inboxxhq-ci-docker
+    timeout-minutes: 60 # x2 for the shared CI host (was 30 on GitHub-hosted)
     permissions:
       contents: read
       id-token: write
@@ -2842,13 +2842,13 @@ jobs:
       && needs.tree-verified.outputs.verified != 'true'
       && needs.resolve.outputs.repo_kind == 'deployable'
       && needs.resolve.outputs.language == 'go'
-    runs-on: ubuntu-latest
+    runs-on: inboxxhq-ci-docker
     # Image builds dominate: two Go services compiled from source. The auth suite measures ~70s
     # of test execution against roughly four minutes of build, so this ceiling is several times
     # the observed cost rather than a budget to grow into. It is set deliberately tight: a
     # ceiling is what a hung container costs the author, and a suite that legitimately
     # approaches this number has outgrown the merge gate and belongs on a schedule (RFC-0037 §4).
-    timeout-minutes: 20
+    timeout-minutes: 40 # x2 for the shared CI host (was 20 on GitHub-hosted)
     permissions:
       contents: read
       # Sibling repositories are private, and both Dockerfiles resolve private
@@ -2959,8 +2959,10 @@ jobs:
       # neither and everything after it gets the room. "Free disk before saving the layer cache"
       # at the end of this job cannot be moved up to do this: it removes the builder and every
       # image, which is what the suite is about to use.
+      # Only there: a Docker-pool slot's images live on the CI host's disk, and its image has neither
+      # directory.
       - name: Reclaim runner disk the suite builds into
-        if: steps.selection.outputs.present == 'true'
+        if: steps.selection.outputs.present == 'true' && runner.environment == 'github-hosted'
         shell: bash
         run: |
           # No -e (the runner's bash starts with it): nothing in this step may fail the job. A
@@ -3070,11 +3072,15 @@ jobs:
       # an exact match on a branch that still has the old go.sum. GitHub evicts an entry nothing
       # has read for seven days.
       #
+      # Only on a GitHub-hosted runner. On the CI host the directory would sit in the job's RAM
+      # workspace, gigabytes of it, and actions/cache's upload from self-hosted runners has hung until
+      # the job's timeout (2026-10-08; see go-build-cache/restore). There the images build uncached.
+      #
       # Restore and save are separate steps rather than one `actions/cache`, so that disk can be
       # freed between the suite and the save. See "Free disk before saving the layer cache".
       - name: Restore the image layer cache
         id: layercache
-        if: steps.selection.outputs.present == 'true'
+        if: steps.selection.outputs.present == 'true' && runner.environment == 'github-hosted'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/e2e-build-cache
@@ -3110,7 +3116,7 @@ jobs:
           # it is on a workstation, the build behaves exactly as it did before. The workflow
           # states the location and nothing else - it does not know that a cache becomes
           # cache_from, or that compose is involved at all.
-          E2E_BUILD_CACHE: local:${{ runner.temp }}/e2e-build-cache
+          E2E_BUILD_CACHE: ${{ runner.environment == 'github-hosted' && format('local:{0}/e2e-build-cache', runner.temp) || '' }}
           # Where the stack's base images come from, the same choice frontend-image-ci.yaml makes
           # for its builds. Service Dockerfiles and compose files name official images as
           # public.ecr.aws/docker/library/<name>, which is right for the deploy lane in AWS. From
@@ -3157,6 +3163,7 @@ jobs:
         id: cachefit
         if: >-
           steps.selection.outputs.present == 'true'
+          && runner.environment == 'github-hosted'
           && steps.layercache.outputs.cache-hit != 'true'
         shell: bash
         env:
