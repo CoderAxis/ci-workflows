@@ -999,12 +999,16 @@ jobs:
           fi
           exit 0
 
+      # For a person looking into one run; no job reads it. Two days, because at fourteen these
+      # files were most of the InboxxHQ organization's artifact storage, and on 2026-12-27 its full quota
+      # failed every job that uploads anything.
       - name: Upload coverage
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: coverage-${{ github.run_id }}-${{ github.run_attempt }}
           path: coverage.out
-          retention-days: 14
+          retention-days: 2
 
   codeql:
     name: CodeQL
@@ -1712,11 +1716,13 @@ jobs:
 
       - name: Upload the finding report
         if: always()
+        continue-on-error: true # a report, not the check: a full artifact quota must not fail it
         uses: actions/upload-artifact@v4
         with:
           name: uuid-policy-report
           path: uuid-policy-report.json
           if-no-files-found: ignore
+          retention-days: 7
 
       - name: Remove the central checkout
         if: always()
@@ -2476,12 +2482,13 @@ jobs:
       # the workflow this exists to remove.
       - name: Upload the baseline report
         if: always()
+        continue-on-error: true # a report, not the check: a full artifact quota must not fail it
         uses: actions/upload-artifact@v4
         with:
           name: gateway-baseline-report
           path: gateway-baseline-report.json
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 7
 
   contract:
     name: API contract

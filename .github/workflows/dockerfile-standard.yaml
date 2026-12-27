@@ -89,8 +89,10 @@ jobs:
 
       - name: Upload dockerfile-standard report (machine-readable)
         if: always()
+        continue-on-error: true # a report, not the check: a full artifact quota must not fail it
         uses: actions/upload-artifact@v4
         with:
           name: dockerfile-standard-report
           path: dockerfile-standard-report.json
           if-no-files-found: warn
+          retention-days: 7
