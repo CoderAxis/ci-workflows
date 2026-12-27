@@ -123,6 +123,15 @@ on:
         required: false
         type: string
         default: inboxxhq-ci-heavy
+      docker_runner:
+        description: >-
+          The runs-on label for the jobs that need a Docker daemon: Integration tests, Docker-backed
+          tests and End-to-end. The default is the CI host's Docker pool (inboxxhq-infra
+          hosts/envs/ci/ci-runners.yaml), where each job has a daemon of its own. The input exists for
+          a suite the pool cannot run; a repo that sets ubuntu-latest pays GitHub-hosted minutes.
+        required: false
+        type: string
+        default: inboxxhq-ci-docker
 
 # No `secrets:` block, deliberately. Every token this pipeline uses is minted from the job's own
 # OIDC identity via ci-app-token and ci-slack-notify, so a repository forwards nothing: the
@@ -2017,7 +2026,7 @@ jobs:
       && needs.tree-verified.outputs.verified != 'true'
       && needs.resolve.outputs.repo_kind == 'deployable'
       && needs.resolve.outputs.language == 'go'
-    runs-on: inboxxhq-ci-docker
+    runs-on: ${{ inputs.docker_runner }}
     timeout-minutes: 90 # x2 for the shared CI host (was 45 on GitHub-hosted)
     permissions:
       contents: read
@@ -2227,7 +2236,7 @@ jobs:
       && needs.resolve.outputs.language == 'go'
       && needs.resolve.outputs.repo_kind != 'deployable'
       && needs.build-test.outputs.docker_packages != ''
-    runs-on: inboxxhq-ci-docker
+    runs-on: ${{ inputs.docker_runner }}
     timeout-minutes: 60 # x2 for the shared CI host (was 30 on GitHub-hosted)
     permissions:
       contents: read
@@ -2842,7 +2851,7 @@ jobs:
       && needs.tree-verified.outputs.verified != 'true'
       && needs.resolve.outputs.repo_kind == 'deployable'
       && needs.resolve.outputs.language == 'go'
-    runs-on: inboxxhq-ci-docker
+    runs-on: ${{ inputs.docker_runner }}
     # Image builds dominate: two Go services compiled from source. The auth suite measures ~70s
     # of test execution against roughly four minutes of build, so this ceiling is several times
     # the observed cost rather than a budget to grow into. It is set deliberately tight: a

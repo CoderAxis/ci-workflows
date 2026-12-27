@@ -380,13 +380,10 @@ jobs:
       contents: write # push the tag, create the release
       id-token: write # keyless provenance
       attestations: write
-      # anchore/sbom-action uploads each SBOM as a workflow artifact and then downloads it back to
-      # attach to the release, and downloading needs actions: read. Listing any scope here sets
-      # every unlisted one to none, so omitting this did not fall back to the caller's grant - it
-      # revoked it. The SBOMs were generated and uploaded, and the step then failed on its own
-      # artifact with "Resource not accessible by integration", after the tag had already been
-      # pushed: the module was importable at the new version but had no release to attach anything
-      # to. Every caller of this workflow already grants actions: read, because ci-gate needs it.
+      # Listing any scope here sets every unlisted one to none. Omitting this one once revoked the
+      # caller's grant, and the release stopped after its tag had been pushed: anchore/sbom-action read
+      # its own artifact back to attach it. The files are attached from disk now; the scope stays
+      # because every caller grants it and nothing after the tag may fail for want of a permission.
       actions: read
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -773,7 +770,8 @@ jobs:
         with:
           format: spdx-json
           output-file: sbom.spdx.json
-          upload-artifact: true
+          # Stored by the step below, where a refusal cannot stop the release.
+          upload-artifact: false
 
       - name: Generate SBOM (CycloneDX)
         if: steps.ver.outputs.releasable == 'true'
@@ -781,7 +779,33 @@ jobs:
         with:
           format: cyclonedx-json
           output-file: sbom.cyclonedx.json
-          upload-artifact: true
+          # Stored by the step below, where a refusal cannot stop the release.
+          upload-artifact: false
+
+      # The files are required: a release without a list of what is in it is not published. Storing a
+      # second copy is not, and this runs after the tag is pushed, so a refused artifact (2026-12-27:
+      # "Artifact storage quota has been hit") would leave a version that is tagged and importable,
+      # with no release and no consumer told of it. The lasting copy is the release's own asset.
+      - name: Both SBOMs were produced
+        if: steps.ver.outputs.releasable == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in sbom.spdx.json sbom.cyclonedx.json; do
+            [[ -s "${f}" ]] || { echo "::error::${f} was not produced"; exit 1; }
+            python3 -m json.tool "${f}" >/dev/null || { echo "::error::${f} is not JSON"; exit 1; }
+          done
+
+      - name: Keep a copy of the SBOMs
+        if: steps.ver.outputs.releasable == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ steps.ver.outputs.version }}
+          path: |
+            sbom.spdx.json
+            sbom.cyclonedx.json
+          retention-days: 90
 
       # GitHub Attestations API availability is a platform constraint, not an auth one. The App
       # mints valid tokens and attestations: write is granted, but GitHub still rejects persistence
