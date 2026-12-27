@@ -200,16 +200,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 .api-contract-tools/scripts/check-api-contract.py . \
-            --controls .api-contract-tools/controls/api-contract.yaml \
-            --report api-contract-report.json
-
-      - name: Upload API-contract report (machine-readable)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: api-contract-report
-          path: api-contract-report.json
-          if-no-files-found: ignore
+            --controls .api-contract-tools/controls/api-contract.yaml
 
       - name: Set up Go
         if: inputs['pre-test-command'] != '' || inputs['contract-test-command'] != ''

@@ -174,16 +174,7 @@ jobs:
           python3 .coderaxis-ci/scripts/check-schema-lint.py \
             --repo-root . \
             --mode diff \
-            --base-ref "origin/${{ github.base_ref }}" \
-            --report schema-lint-report.json
-
-      - name: Upload the schema-lint report
-        if: always() && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
-        with:
-          name: schema-lint-report
-          path: schema-lint-report.json
-          if-no-files-found: ignore
+            --base-ref "origin/${{ github.base_ref }}"
 
       # The same server as service-ci's Build and test (PostgreSQL 18 + pgvector, same locale and
       # credentials), so a migration that creates the vector extension when it is available is

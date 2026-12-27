@@ -118,6 +118,33 @@ jobs:
               echo "::error::$id no longer fires on the violating fixture"; exit 1; }
           done
 
+  # What the shared workflows store as artifacts, that storing it cannot fail a check, and that each
+  # check which used to store a report still fails when its rule is broken. It runs the workflows' own
+  # steps, so a check that stops failing is caught here however it was made to.
+  stored-artifacts:
+    name: Central scripts - stored artifacts and the checks before them
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Install checker dependencies
+        run: python3 -m pip install --upgrade PyYAML jsonschema
+
+      - name: Each check still fails on an example that breaks its rule; storing cannot fail one
+        run: python3 scripts/test_stored_artifacts.py
+
   central-scripts-raw-sql:
     name: Central scripts - raw-SQL guard precision and recall
     runs-on: ubuntu-latest
