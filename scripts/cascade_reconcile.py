@@ -377,6 +377,11 @@ def plan(graph: dict, api: Api, only: set[str], policy: rcp.Policy | None = None
             cref = repo_of(nodes.get(name) or {})
             if not cref or not head:
                 continue
+            # Nothing deploys a tool, and it has no workflow to hear this: the dispatch was accepted
+            # and reached nobody, every hour. Whoever builds it moves its pin (content-fanout.yaml).
+            if nodes[name].get("type") == "tool":
+                skipped.append(f"{name}: a tool, which moves its own frontend-core pin")
+                continue
             pin = api.get(cref[0], f"/repos/{cref[0]}/{cref[1]}/contents/.frontend-core-ref", raw=True) or ""
             m = re.search(r"^core_sha=([0-9a-f]{40})", pin, re.M)
             if not m:

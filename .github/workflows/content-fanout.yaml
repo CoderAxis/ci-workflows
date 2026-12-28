@@ -124,6 +124,7 @@ jobs:
       event_type: ${{ steps.consumers.outputs.event_type }}
       consumers: ${{ steps.consumers.outputs.consumers }}
       count: ${{ steps.consumers.outputs.count }}
+      unresolved: ${{ steps.consumers.outputs.unresolved }}
     steps:
       # Scoped to the catalog repository alone: resolution reads the catalog and nothing else, so an
       # installation-wide token here would be reach this job has no use for.
@@ -260,10 +261,17 @@ jobs:
                   if near.get("name"):
                       other_kinds.setdefault(str(near["name"]), key)
 
-          targets, missing = [], []
+          nodes = graph.get("nodes") or {}
+          targets, missing, tools = [], [], []
           for name in names:
               placed = deployables.get(name)
               if placed is None:
+                  # A tool really consumes the artifact and is right to be in the graph, but nothing
+                  # deploys it: it is built on the machine of the person who runs it, who moves its
+                  # pin. It has no workflow to tell, and it is not a gap in the service catalog.
+                  if (nodes.get(name) or {}).get("type") == "tool":
+                      tools.append(name)
+                      continue
                   found_as = other_kinds.get(name)
                   missing.append(
                       f"  {name}: bound as `{found_as}`, not `deployable_repository`"
@@ -273,15 +281,32 @@ jobs:
               org, service, source = placed
               targets.append({"repository": f"{org}/{name}", "name": name, "service": service})
 
+          # One consumer that cannot be placed must not silence the others. It did from 2026-12-26 on:
+          # a tool had joined the graph, every run stopped here, and two deployed apps were not told
+          # of fourteen pushes. So whoever can be placed is told, and the report job then fails the
+          # run for the rest. With nobody left to tell, this is the end of it.
+          problem = [f"{GRAPH} names {len(missing)} consumer(s) of {artifact!r} that "
+                     f"{SERVICES}/*.yaml cannot resolve to a repository:",
+                     *missing,
+                     "The graph and the service catalog disagree about what exists. Every consumer "
+                     "that is not a tool must be the `deployable_repository` of a catalog service:",
+                     "  deployable_repository:",
+                     "    organization: <github org>",
+                     "    name: <consumer-artifact-name>"]
+          if not targets:
+              if missing:
+                  fail(*problem)
+              fail(f"every consumer {GRAPH} lists for {artifact!r} is a tool ({', '.join(tools)}), so "
+                   "this run would notify nobody and report success.",
+                   "Either an edge is missing from the catalog, or this workflow should stop being "
+                   "called.")
           if missing:
-              fail(f"{GRAPH} names {len(missing)} consumer(s) of {artifact!r} that "
-                   f"{SERVICES}/*.yaml cannot resolve to a repository:",
-                   *missing,
-                   "The graph and the service catalog disagree about what exists. Every consumer "
-                   "must be the `deployable_repository` of a catalog service:",
-                   "  deployable_repository:",
-                   "    organization: <github org>",
-                   "    name: <consumer-artifact-name>")
+              print(f"::error::{problem[0]}")
+              for line in problem[1:]:
+                  print(line)
+          for name in tools:
+              print(f"::notice::{name} uses {artifact} and is not told: it is a tool, built where it "
+                    "runs, and whoever builds it moves its pin.")
 
           # Derived once, here, rather than written into each step that needs it: two hardcoded
           # copies of an event name in one file drift the moment somebody edits one of them, and the
@@ -298,6 +323,7 @@ jobs:
               fh.write(f"event_type={event_type}\n")
               fh.write(f"consumers={json.dumps(targets, separators=(',', ':'))}\n")
               fh.write(f"count={len(targets)}\n")
+              fh.write(f"unresolved={','.join(m.strip().split(':')[0] for m in missing)}\n")
 
           print(f"{artifact} moves are announced as {event_type!r}", file=sys.stderr)
           print(f"{artifact} has {len(targets)} consumer(s) in the catalog:", file=sys.stderr)
@@ -644,6 +670,7 @@ jobs:
           RESULT: ${{ needs.notify.result }}
           CONSUMERS: ${{ needs.resolve.outputs.consumers }}
           COUNT: ${{ needs.resolve.outputs.count }}
+          UNRESOLVED: ${{ needs.resolve.outputs.unresolved }}
           ARTIFACT: ${{ needs.resolve.outputs.artifact }}
           SHA: ${{ github.sha }}
         run: |
@@ -657,4 +684,36 @@ jobs:
                  "already has. Re-run this job to retry the notification."
             exit 1
           fi
+          if [[ -n "${UNRESOLVED}" ]]; then
+            echo "::error::${COUNT} consumer(s) were notified, and ${UNRESOLVED} was not: the service" \
+                 "catalog cannot place it. The job that resolves the consumers says what is missing."
+            exit 1
+          fi
           echo "every consumer the catalog declares was notified (${COUNT})"
+
+  # Nobody watches the runs of a shared repository's main. The fan-out was red on every push from
+  # 2026-12-26 to 2026-12-28 and was found by chance: the hourly cascade reconcile brought the apps
+  # up to date an hour late, which hid it. ci-slack-notify never fails the job.
+  tell:
+    name: Tell somebody the fan-out failed
+    needs: [resolve, ci-gate, notify, fan-out-report]
+    if: always() && contains(needs.*.result, 'failure')
+    runs-on: inboxxhq-ci-light
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Name what failed
+        id: failed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 -c 'import json,os; print("jobs=" + ", ".join(k for k, v in json.loads(os.environ["NEEDS"]).items() if v["result"] == "failure"))' >> "${GITHUB_OUTPUT}"
+
+      - uses: coderaxis/ci-workflows/ci-slack-notify@v1
+        with:
+          status: failure
+          alerts-channel: ${{ vars.SLACK_ALERTS_CHANNEL }}
+          title: "Fan-out failed: consumers were not told of a change"
+          text: "Failed: ${{ steps.failed.outputs.jobs }}. Until it is repaired, a consumer keeps what it has until the hourly cascade reconcile, if that covers it. ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
