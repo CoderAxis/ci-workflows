@@ -1,0 +1,35 @@
+name: Set up Docker Buildx
+description: >-
+  A Buildx builder whose Docker Hub pulls go where this machine's Docker daemon sends its own.
+  The builder is a container with a resolver of its own: it reads neither the daemon's registry
+  mirrors nor its image store. On a CI host whose slots share one address and pull through a
+  read-through mirror, a plain builder goes around the mirror, for the base images and for the
+  Dockerfile's `# syntax=` image alike.
+
+outputs:
+  name:
+    description: The builder's name.
+    value: ${{ steps.buildx.outputs.name }}
+  docker-hub:
+    description: >-
+      'true' when Docker Hub is the place to take official images from: on a GitHub-hosted runner,
+      which GitHub exempts from Docker Hub's pull limit, and on a machine with a mirror of it.
+      Elsewhere 'false': Docker Hub's anonymous limit counts per address, so an image is taken from
+      the registry its Dockerfile names.
+    value: ${{ steps.hub.outputs.docker-hub }}
+
+runs:
+  using: composite
+  steps:
+    - name: Where Docker Hub pulls go
+      id: hub
+      shell: bash
+      env:
+        HOSTED: ${{ runner.environment == 'github-hosted' }}
+      run: bash "${GITHUB_ACTION_PATH}/docker-hub-mirror.sh" >> "${GITHUB_OUTPUT}"
+
+    - name: Set up Docker Buildx
+      id: buildx
+      uses: docker/setup-buildx-action@v3
+      with:
+        buildkitd-config-inline: ${{ steps.hub.outputs.config }}

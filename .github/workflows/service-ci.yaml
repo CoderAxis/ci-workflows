@@ -3040,7 +3040,7 @@ jobs:
       - name: Set up a builder that can export layer cache
         id: buildx
         if: steps.selection.outputs.present == 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: coderaxis/ci-workflows/setup-buildx@v1
 
       # Keyed on the dependency manifests rather than the commit, which is deliberate. The layer
       # this cache exists to preserve is `go mod download`, and that layer is invalidated by
@@ -3137,9 +3137,11 @@ jobs:
           # runners, and both registries serve the same digests. With this set, TestMain
           # (platform-testing-go releases after v0.2.1) gives each built service a BuildKit named
           # context per base image and each pulled image its docker.io twin; the suite's files
-          # stay as they are. An older harness ignores it. On a self-hosted runner it is empty and
-          # images are pulled as written, because from AWS the trade-off reverses.
-          E2E_BASE_IMAGES: ${{ runner.environment == 'github-hosted' && 'docker-hub' || '' }}
+          # stay as they are. An older harness ignores it. Our own CI host shares one address among
+          # its slots and has a mirror of Docker Hub, which its daemon and the builder above both
+          # ask, so the same holds there. On a self-hosted runner without a mirror it is empty and
+          # images are pulled as written.
+          E2E_BASE_IMAGES: ${{ steps.buildx.outputs.docker-hub == 'true' && 'docker-hub' || '' }}
         run: |
           set -euo pipefail
           # The identical command `ihq e2e` runs. The stack is brought up and torn down by

@@ -19,12 +19,12 @@ under docker/library that is not an official image.
 THE WIRING, against frontend-image-ci.yaml itself. A correct script whose output reaches one of
 the two builds is the failure this lane would actually have: the image build passes and the unit
 test build dies on the same 429. So every `docker buildx build` in the workflow must consume the
-redirect, the redirect must be confined to GitHub-hosted runners, and the script must be given
-the same --build-arg names as the builds.
+redirect, the redirect must run only where setup-buildx says Docker Hub is the place to pull from,
+and the script must be given the same --build-arg names as the builds.
 
 THE E2E SWITCH, against service-ci.yaml. Its End-to-end job builds inside the suite's TestMain,
 which applies the same redirect itself when E2E_BASE_IMAGES=docker-hub, so the job must set that
-on GitHub-hosted runners and on nothing else.
+where setup-buildx says so and nowhere else.
 
 The bias under test is toward leaving an image alone. A missed redirect builds exactly as the
 lane did before; a wrong one names an image that does not exist, or one the Dockerfile never
@@ -203,8 +203,12 @@ expect(len(producers) == 1, "exactly one step computes the redirect", str(len(pr
 producer = producers[0] if producers else {}
 step_id = producer.get("id", "")
 expect(bool(step_id), "the redirect step has an id the builds can read")
-expect(re.fullmatch(r"\s*runner\.environment\s*==\s*'github-hosted'\s*", str(producer.get("if", ""))) is not None,
-       "the redirect runs on GitHub-hosted runners only", str(producer.get("if")))
+SETUP = "coderaxis/ci-workflows/setup-buildx@v1"
+expect([s.get("id") for s in steps if s.get("uses") == SETUP] == ["buildx"],
+       "the builder is the one that knows the machine's Docker Hub mirror")
+expect(str(producer.get("if", "")).strip() == "steps.buildx.outputs.docker-hub == 'true'",
+       "the redirect runs exactly where that setup says Docker Hub is the place to pull from",
+       str(producer.get("if")))
 
 builds = [s for s in steps if "docker buildx build" in s.get("run", "")]
 expect(len(builds) == workflow_text.count("docker buildx build") == 2,
@@ -223,6 +227,7 @@ for s in builds:
     invocation = body[body.index("docker buildx build"):]
     expect('"${build_contexts[@]}"' in invocation and "--build-context" in body,
            f"{name!r} passes the redirect to docker buildx build")
+    expect("retry-image-pulls.sh docker buildx build" in body, f"{name!r} waits out a registry's limit")
     build_args = set(re.findall(r"--build-arg\s+([A-Za-z_][A-Za-z0-9_]*)=", invocation))
     expect(build_args <= producer_args,
            f"{name!r} gives the script every --build-arg it gives the build",
@@ -236,7 +241,8 @@ for s in builds:
 # so it cannot take the named contexts from a step here. TestMain computes the same redirect, with
 # a port of this script held to the same fixtures, when E2E_BASE_IMAGES=docker-hub. Losing that
 # variable brings the 429 back on every service with a suite, and setting it on a self-hosted
-# runner would move AWS-side pulls onto Docker Hub's anonymous quota, so both are pinned here.
+# runner without a mirror would move its pulls onto Docker Hub's anonymous quota, so both are
+# pinned here.
 
 print("service-ci e2e wiring:")
 SERVICE_CI = REPO / ".github" / "workflows" / "service-ci.yaml"
@@ -244,9 +250,11 @@ e2e_steps = yaml.safe_load(SERVICE_CI.read_text(encoding="utf-8"))["jobs"]["e2e"
 suites = [s for s in e2e_steps if "go test -tags e2e" in s.get("run", "")]
 expect(len(suites) == 1, "exactly one step runs the end-to-end suite", str(len(suites)))
 suite_env = (suites[0].get("env") or {}) if suites else {}
-expect(re.fullmatch(r"\$\{\{\s*runner\.environment\s*==\s*'github-hosted'\s*&&\s*'docker-hub'\s*\|\|\s*''\s*\}\}",
-                    str(suite_env.get("E2E_BASE_IMAGES", ""))) is not None,
-       "the suite step sets E2E_BASE_IMAGES=docker-hub on GitHub-hosted runners only",
+expect([s.get("id") for s in e2e_steps if s.get("uses") == SETUP] == ["buildx"],
+       "its builder knows the machine's Docker Hub mirror")
+expect(str(suite_env.get("E2E_BASE_IMAGES", "")) ==
+       "${{ steps.buildx.outputs.docker-hub == 'true' && 'docker-hub' || '' }}",
+       "the suite step sets E2E_BASE_IMAGES=docker-hub exactly where that setup says so",
        str(suite_env.get("E2E_BASE_IMAGES")))
 
 
@@ -258,7 +266,7 @@ def main() -> int:
         return 1
     print("base-image build contexts self-test: OK - every fixture matches its expected output "
           "exactly, the BuildKit edge cases hold, and both buildx invocations in "
-          "frontend-image-ci.yaml take the redirect on GitHub-hosted runners only.")
+          "frontend-image-ci.yaml take the redirect where Docker Hub is the place to pull from.")
     return 0
 
 

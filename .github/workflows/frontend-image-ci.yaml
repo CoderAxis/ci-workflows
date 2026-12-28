@@ -132,9 +132,10 @@ jobs:
       # which is how the private dependencies are cloned without baking a token
       # into a layer.
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        id: buildx
+        uses: coderaxis/ci-workflows/setup-buildx@v1
 
-      # WHERE THE BASE IMAGES COME FROM ON A HOSTED RUNNER. The Dockerfile names
+      # WHERE THE BASE IMAGES COME FROM. The Dockerfile names
       # public.ecr.aws/docker/library/..., and the check above keeps it that way, because the
       # deploy lane builds in CodeBuild, where Docker Hub's anonymous quota is the one that runs
       # out. From a GitHub-hosted runner it is the other way round. ECR Public caps anonymous
@@ -151,11 +152,16 @@ jobs:
       # (--build-context <ecr ref>=docker-image://docker.io/library/...): a named context whose
       # name matches a FROM reference replaces that image. The script reads the Dockerfile the
       # way BuildKit does (stage references, ARG-defaulted images, digests), so give it the same
-      # --build-arg values as the builds below. On a self-hosted runner (runs_on) this step is
-      # skipped and both builds pull from ECR Public as before; from AWS the trade-off reverses.
-      - name: Pull base images from Docker Hub on a GitHub-hosted runner
+      # --build-arg values as the builds below.
+      #
+      # On our own CI host the same limit counts for one address that every slot shares: on
+      # 2026-12-28 a web app's build died there on its first pull with the same 429. That host has
+      # a read-through mirror of Docker Hub, so there too the images are taken from docker.io, and
+      # the builder set up above asks the mirror for them. A self-hosted runner without a mirror
+      # skips this step and pulls what the Dockerfile names.
+      - name: Take the base images from Docker Hub
         id: base_images
-        if: runner.environment == 'github-hosted'
+        if: steps.buildx.outputs.docker-hub == 'true'
         shell: bash
         env:
           CORE_REF: ${{ steps.core.outputs.ref }}
@@ -183,7 +189,7 @@ jobs:
           GH_TOKEN_VALUE: ${{ steps.core_token.outputs.token }}
           IMAGE_NAME: ${{ inputs.image_name }}
           CORE_REF: ${{ steps.core.outputs.ref }}
-          # Empty on a self-hosted runner, where the step above does not run.
+          # Empty where the step above does not run.
           BASE_IMAGE_CONTEXTS: ${{ steps.base_images.outputs.contexts }}
         run: |
           set -euo pipefail
@@ -194,7 +200,7 @@ jobs:
           while IFS= read -r pair; do
             if [[ -n "${pair}" ]]; then build_contexts+=(--build-context "${pair}"); fi
           done <<<"${BASE_IMAGE_CONTEXTS}"
-          docker buildx build \
+          bash .coderaxis-ci/scripts/retry-image-pulls.sh docker buildx build \
             "${build_contexts[@]}" \
             --secret "id=gh_token,src=${TOKEN_FILE}" \
             --build-arg TARGETARCH=amd64 \
@@ -228,7 +234,7 @@ jobs:
           while IFS= read -r pair; do
             if [[ -n "${pair}" ]]; then build_contexts+=(--build-context "${pair}"); fi
           done <<<"${BASE_IMAGE_CONTEXTS}"
-          docker buildx build \
+          bash .coderaxis-ci/scripts/retry-image-pulls.sh docker buildx build \
             "${build_contexts[@]}" \
             --secret "id=gh_token,src=${TOKEN_FILE}" \
             --build-arg TARGETARCH=amd64 \
