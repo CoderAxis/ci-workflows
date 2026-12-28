@@ -15,9 +15,8 @@ name: Documentation Governance
 # Domain-specific catalog schema + generated-artifact drift is DELEGATED to the repo's own
 # scripts/build_catalog.py --check (DOC-0010), never duplicated centrally.
 #
-# The checker + control catalog live ONCE here (SSOT) — docs repos vendor nothing. A
-# machine-readable JSON report is uploaded as an artifact for dashboards / compliance,
-# exactly like delivery-model-guard and dockerfile-standard.
+# The checker + control catalog live ONCE here (SSOT) — docs repos vendor nothing. Every
+# finding is in the job's log; no report is stored (scripts/test_stored_artifacts.py).
 #
 # Versioning: consumers pin @v1 (moving major tag). Breaking changes bump @v2.
 

@@ -11,8 +11,8 @@
 # modules/arc-runners: InboxxHQ-CoderAxis in arc-runners, CoderAxis in
 # arc-runners-coderaxis), so a reusable workflow names the label plainly
 # whichever owner calls it. inboxxhq-ci-heavy is one job per node, for
-# service-ci's Build and test. The lanes that still need Docker (Integration,
-# Docker-backed tests, End-to-end) stay on ubuntu-latest.
+# service-ci's Build and test. The lanes that need a Docker daemon
+# (Integration, Docker-backed tests, End-to-end, the frontend image build) run on inboxxhq-ci-docker.
 self-hosted-runner:
   labels:
     - inboxxhq-ci
@@ -21,3 +21,5 @@ self-hosted-runner:
     # Ungated one-core slots (inboxxhq-infra hosts/envs/ci/ci-runners.yaml, light reserve) for the
     # service-ci jobs that only check out and decide; the shared slots take this label too.
     - inboxxhq-ci-light
+    # Slots with a Docker daemon of their own (sysbox; hosts/envs/ci/ci-runners.yaml, Docker pools).
+    - inboxxhq-ci-docker

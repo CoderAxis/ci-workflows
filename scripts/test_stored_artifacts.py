@@ -35,6 +35,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 STORED = {
     ("service-ci.yaml", "Upload coverage"): (14, "the fleet's coverage survey: a person, from every repository's newest run"),
     ("service-ci.yaml", "Upload the verified-tree record"): (7, "the next run on main: scripts/tree-verified.py refuses an older one"),
+    ("module-release.yaml", "Keep a copy of the SBOMs"): (90, "audit; the lasting copy is the release's own asset"),
     ("fleet-governance.yaml", "Upload the requirement-chain artifact this fleet yields"): (14, "whoever regenerates the committed copy: gh run download"),
 }
 # This repository's own lane, which no other repository calls.
@@ -75,7 +76,7 @@ def every_upload_is_listed_and_cannot_fail_the_job() -> None:
 class Check:
     """One check's step, run as GitHub runs it, in a directory of its own."""
 
-    def __init__(self, file: str, step: str, inputs: dict[str, str] | None = None, env: dict[str, str] | None = None):
+    def __init__(self, file: str, step: str, inputs: dict[str, str] | None = None, env: dict[str, str] | None = None, when: str | None = None):
         self.what = f"{file}: {step}"
         self.inputs, self.env = inputs or {}, env or {}
         found = [(j, s) for j in workflow(file)["jobs"].values() for s in j.get("steps") or [] if s.get("name") == step]
@@ -83,6 +84,9 @@ class Check:
         job, self.step = found[0]
         for where, node in (("job", job), ("step", self.step)):
             expect(not node.get("continue-on-error"), f"{self.what}: the {where} is continue-on-error, so the check cannot fail")
+        # A check that does not run cannot fail either. Its condition is part of it: written here, so
+        # that narrowing it takes a change in this file too.
+        expect(self.step.get("if") == when, f"{self.what}: it runs if {self.step.get('if')!r}, this test knows {when!r}")
 
     def run(self, directory: Path) -> subprocess.CompletedProcess:
         def value(m: re.Match) -> str:
@@ -155,7 +159,7 @@ def every_check_still_fails(tmp: Path) -> None:
     c.judge(bad, False, "::error")
     c.judge(place(tmp, "api-good", None, ".api-contract-tools"), True)
 
-    c = Check("schema-compatibility.yaml", "Schema lint (DDL conventions)", {"github.base_ref": "main"})
+    c = Check("schema-compatibility.yaml", "Schema lint (DDL conventions)", {"github.base_ref": "main"}, when="github.event_name == 'pull_request'")
     for name, passes in (("schema-lint-violating", False), ("schema-lint-conformant", True)):
         d = place(tmp, name, None, ".coderaxis-ci")
         git(d, "init", "-q", "-b", "main")
@@ -234,15 +238,34 @@ def coverage(tmp: Path) -> None:
     expect(bad.returncode != 0, "a file that is no profile must be refused, not stored empty")
 
 
+def a_release_still_needs_its_sboms(tmp: Path) -> None:
+    c = Check("module-release.yaml", "Both SBOMs were produced", when="steps.ver.outputs.releasable == 'true'")
+    d = tmp / "sbom" / "work"
+    d.mkdir(parents=True)
+    c.judge(d, False, "sbom.spdx.json was not produced")
+    (d / "sbom.spdx.json").write_text("{}", encoding="utf-8")
+    (d / "sbom.cyclonedx.json").write_text("", encoding="utf-8")
+    c.judge(d, False, "sbom.cyclonedx.json was not produced")
+    (d / "sbom.cyclonedx.json").write_text("{}", encoding="utf-8")
+    c.judge(d, True)
+    steps = workflow("module-release.yaml")["jobs"]["release"]["steps"]
+    sboms = [s for s in steps if str(s.get("uses", "")).startswith("anchore/sbom-action@")]
+    expect(len(sboms) == 2, "module-release.yaml: two SBOMs, SPDX and CycloneDX")
+    for s in sboms:
+        expect(s["with"].get("upload-artifact") is False, f"{s['name']}: the action stores its own artifact, and a refusal fails the release after its tag")
+        expect(not s.get("continue-on-error"), f"{s['name']}: the SBOM itself is required")
+
+
 def main() -> int:
     every_upload_is_listed_and_cannot_fail_the_job()
     with tempfile.TemporaryDirectory() as t:
         every_check_still_fails(Path(t))
         coverage(Path(t))
+        a_release_still_needs_its_sboms(Path(t))
     if failures:
         print("\n\n".join(f"FAIL {f}" for f in failures))
         return 1
-    print("stored artifacts self-test: OK - three things are stored, each with a reader and none able to fail a job; the nine checks still fail on an example that breaks their rule; and the stored coverage gives the same figures.")
+    print("stored artifacts self-test: OK - four things are stored, each with a reader and none able to fail a job; the nine checks still run, and still fail on an example that breaks their rule; a release still needs its SBOMs; and the stored coverage gives the same figures.")
     return 0
 
 
