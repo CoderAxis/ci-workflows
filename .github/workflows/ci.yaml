@@ -229,7 +229,8 @@ jobs:
         run: python3 scripts/test_event_topic_literals.py
 
   # ── base-image build contexts (frontend-image-ci.yaml's hosted-runner redirect) ─────────────
-  # On a GitHub-hosted runner frontend-image-ci.yaml takes each public.ecr.aws/docker/library base
+  # On a GitHub-hosted runner, and on a host with a mirror of Docker Hub (setup-buildx),
+  # frontend-image-ci.yaml takes each public.ecr.aws/docker/library base
   # image from docker.io instead, through BuildKit named contexts that
   # scripts/base-image-build-contexts.py computes from the caller's Dockerfile. The comment on
   # that step says why: ECR Public's anonymous allowance is shared by every hosted runner behind
@@ -259,6 +260,9 @@ jobs:
 
       - name: Fixtures, BuildKit edge cases, and the frontend-image-ci.yaml and service-ci.yaml wiring
         run: python3 scripts/test_base_image_build_contexts.py
+
+      - name: Where a builder's pulls go, and which failures are tried again
+        run: python3 scripts/test_image_pulls.py
 
       # The same builder frontend-image-ci.yaml uses (docker-container), so the proof is about
       # the resolver the frontends actually build with.
