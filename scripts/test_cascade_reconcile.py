@@ -2,6 +2,7 @@
 """Tests for scripts/cascade_reconcile.py against a stubbed GitHub API (no network)."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -123,6 +124,15 @@ def main() -> int:
     expect(names == {"web-app"}, "only the frontend whose core_sha differs from the tip is re-announced")
 
     expect(not r["frontends_held"], "a pin the tip contains is not held")
+
+    # A tool uses frontend-core and has no workflow to hear of it: re-announcing reached nobody, hourly.
+    graph = json.loads(json.dumps(GRAPH))
+    graph["nodes"]["operator"] = {**graph["nodes"]["web-app"], "name": "operator", "type": "tool",
+                                  "repository": {**graph["nodes"]["web-app"]["repository"], "name": "operator"}}
+    graph["consumers"]["frontend-core"].append("operator")
+    tool = cr.plan(graph, StubApi(dict(FILES, **{"operator/.frontend-core-ref": FILES["web-app/.frontend-core-ref"]}), TAGS, HEADS), set())
+    expect({f["name"] for f in tool["frontends"]} == {"web-app"} and any(s.startswith("operator: a tool") for s in tool["skipped"]),
+           f"a tool is not re-announced to, and the report says so: {tool['frontends']}")
 
     # 2026-12-24: inboxxhq-web-app pinned the head of the open frontend-core #207; every pass
     # re-announced a tip without it and the app's bump opened a revert (web-app #543 to #552).

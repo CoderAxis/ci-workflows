@@ -1090,6 +1090,11 @@ jobs:
       - name: frontend-core pin guard (never backwards, stale bumps closed)
         run: python3 scripts/test_frontend_core_pin.py
 
+      # Who is told that a shared artifact moved: one consumer that cannot be placed must neither
+      # silence the others nor go unreported, and a failure must reach a person.
+      - name: content fan-out (who is told, and that a gap is never quiet)
+        run: python3 scripts/test_content_fanout.py
+
       - name: Vulnerability reconcile planner tests
         run: python3 scripts/test_vuln_reconcile.py
 
