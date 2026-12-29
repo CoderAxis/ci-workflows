@@ -235,7 +235,7 @@ def test_go_sum_alone_is_pins_only(tmp: Path) -> None:
 # `sqlc@v1.30.0` itself rather than taking it from the repository's go.mod, so a
 # pin bump cannot change its generated output.
 PIN_SKIPPED = {
-    "codeql", "events", "seeding", "schema", "dockerfile", "structure",
+    "codeql", "events", "seeding", "schema", "dockerfile", "structure", "lint",
     "uuid-policy", "org-vocabulary", "sqlc", "contract-classification",
     "gateway-baseline", "source-invariants", "standards", "docs", "contracts",
 }

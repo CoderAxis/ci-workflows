@@ -8,8 +8,8 @@ name: Reusable Go Lint
 #                     scripts/install-golangci-lint.sh pins
 #   - How it is held: scripts/go-lint-ratchet.py
 #
-# A Go repository with a pipeline of its own (platform-shared-go, platform-contracts-go, the tools)
-# calls it as a job of its ci.yaml:
+# service-ci.yaml calls this for every service and core module. A Go repository with a pipeline of its
+# own (platform-shared-go, platform-contracts-go, the tools) calls it as a job of its ci.yaml:
 #
 #   jobs:
 #     go-lint:

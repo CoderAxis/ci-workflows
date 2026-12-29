@@ -1672,6 +1672,23 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
 
+  # ── Go lint (CT-14) ─────────────────────────────────────────────────────────────────────────
+  # golangci-lint with the linters the concurrency standard names, held to what main already has.
+  # Build and test keeps its own Lint step, which runs `go vet` or the repository's `make lint`.
+  #
+  # A pin bump skips it: the linters read first-party source, which it does not change. A finding a
+  # new dependency version brings is main's by the next pull request, never that change's.
+  lint:
+    name: Go lint
+    needs: [resolve, docs-only, pin-only, tree-verified]
+    if: needs.docs-only.outputs.docs_only != 'true' && needs.resolve.outputs.language == 'go' && needs.pin-only.outputs.pin_only != 'true' && needs.tree-verified.outputs.verified != 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: coderaxis/ci-workflows/.github/workflows/go-lint.yaml@v1
+    with:
+      go_build_tags: ${{ inputs.go_build_tags }}
+
   # ── UUID version policy ─────────────────────────────────────────────────────────────────────
   # Executable form of the "UUIDv7 everywhere, deterministic v3/v5 only where a documented reason
   # exists" rule in ADR-0071 and outbox-ddl-standard §2.1. Until this job existed the rule had no
@@ -3468,7 +3485,7 @@ jobs:
     # gates it skips already passed on this exact tree in the pull request, so the image is built
     # from verified bytes, and there is deliberately no tree-verified clause below.
     needs: [resolve, docs-only, tree-verified, supported-language, standards, build-test, codeql,
-            events, seeding, schema, dockerfile, structure, vulnerabilities, sqlc, docs, contracts,
+            events, seeding, schema, dockerfile, structure, lint, vulnerabilities, sqlc, docs, contracts,
             contract, openapi-generator, lanes, integration, docker-tests, e2e]
     # workflow_dispatch counts alongside push, and deliberately so. A central pipeline change
     # ships by moving @v1, which raises no event in a service repo, and `gh run rerun` replays
@@ -3553,7 +3570,7 @@ jobs:
   ci-passed:
     name: CI passed
     needs: [resolve, docs-only, pin-only, tree-verified, supported-language, standards, build-test,
-            codeql, events, seeding, schema, dockerfile, structure, vulnerabilities, sqlc, docs,
+            codeql, events, seeding, schema, dockerfile, structure, lint, vulnerabilities, sqlc, docs,
             contracts, contract, openapi-generator, lanes, integration, docker-tests, e2e]
     if: ${{ !cancelled() }}
     runs-on: inboxxhq-ci-light
@@ -3645,7 +3662,7 @@ jobs:
     # `docs-only` is here so that a classifier that crashes is reported rather than merely
     # inferred from a pipeline in which nothing ran. `tree-verified` is here for the same reason.
     needs: [resolve, docs-only, tree-verified, supported-language, standards, build-test, codeql,
-            events, seeding, schema, dockerfile, structure, lanes, vulnerabilities, sqlc, docs,
+            events, seeding, schema, dockerfile, structure, lint, lanes, vulnerabilities, sqlc, docs,
             contracts, dependency-review, integration, docker-tests, e2e, contract-classification,
             contract, gateway-baseline, openapi-generator, artifact]
     # always() rather than failure(): several gates above are conditional, and a plain failure()
