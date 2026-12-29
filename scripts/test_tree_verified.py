@@ -505,7 +505,7 @@ def test_the_signature_check_itself() -> None:
 
 # Re-verification: every job docs-only or pin-only may skip, less the keep-list below.
 TREE_SKIPPED = {
-    "standards", "build-test", "events", "seeding", "schema", "dockerfile", "structure",
+    "standards", "build-test", "events", "seeding", "schema", "dockerfile", "structure", "lint",
     "vulnerabilities", "uuid-policy", "org-vocabulary", "sqlc", "contracts", "integration",
     "docker-tests", "contract-classification", "gateway-baseline", "openapi-generator", "e2e",
     "source-invariants", "docs",

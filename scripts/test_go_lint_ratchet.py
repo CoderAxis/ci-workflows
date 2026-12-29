@@ -258,7 +258,15 @@ class TheCommitItIsHeldTo(Case):
 class TheWiring(unittest.TestCase):
     def setUp(self):
         workflows = ROOT / ".github" / "workflows"
+        self.service = yaml.safe_load((workflows / "service-ci.yaml").read_text(encoding="utf-8"))["jobs"]
         self.lint = yaml.safe_load((workflows / "go-lint.yaml").read_text(encoding="utf-8"))["jobs"]["ratchet"]
+
+    def test_every_go_pipeline_runs_it_and_waits_for_it(self):
+        job = self.service["lint"]
+        self.assertEqual("coderaxis/ci-workflows/.github/workflows/go-lint.yaml@v1", job["uses"])
+        self.assertIn("language == 'go'", job["if"])
+        for waits in ("artifact", "ci-passed", "notify"):
+            self.assertIn("lint", self.service[waits]["needs"], waits)
 
     def test_it_runs_on_our_own_runners_with_the_whole_history(self):
         self.assertEqual("inboxxhq-ci", self.lint["runs-on"])

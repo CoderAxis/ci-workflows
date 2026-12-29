@@ -512,7 +512,7 @@ def test_harness_checkout_inside_the_caller_is_not_read() -> None:
 # diff is documentation, and each must therefore depend on the classifier.
 GATED_JOBS = {
     "build-test", "codeql", "events", "seeding", "schema", "dockerfile",
-    "structure", "vulnerabilities", "uuid-policy", "sqlc", "integration",
+    "structure", "lint", "vulnerabilities", "uuid-policy", "sqlc", "integration",
     "docker-tests",
     "contract-classification", "gateway-baseline", "contract",
     "openapi-generator", "e2e", "source-invariants", "dependency-review",
