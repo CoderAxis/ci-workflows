@@ -313,6 +313,36 @@ jobs:
           if (( bad )); then exit 1; fi
           echo "both builds took all ${#pairs[@]} base image(s) from docker.io"
 
+  # ── go lint (CT-14) ─────────────────────────────────────────────────────────────────────────
+  # go-lint.yaml holds every Go repository in the fleet to the findings its main has. Run with the
+  # real linter over one example of each finding, and over repositories whose count rises, falls and
+  # stays: a configuration that finds nothing looks exactly like a clean fleet.
+  go-lint-ratchet:
+    name: Go lint - configuration, ratchet and wiring
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - name: Install the checker's dependencies
+        run: |
+          python3 -m pip install --upgrade PyYAML
+          bash scripts/install-golangci-lint.sh "${RUNNER_TEMP}"
+
+      - name: Every example is found, a rise fails, and nothing else does
+        run: python3 scripts/test_go_lint_ratchet.py --linter "${RUNNER_TEMP}/golangci-lint"
+
   # ── documentation-only fast path ───────────────────────────────────────────────────────────
   # service-ci.yaml now skips its expensive jobs when a push or pull request changed
   # documentation and nothing else. That decision is made once, by scripts/docs-only-diff.py, and

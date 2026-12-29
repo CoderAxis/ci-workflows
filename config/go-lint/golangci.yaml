@@ -1,0 +1,68 @@
+# The linters of the Go concurrency standard (core-docs, CT-14), run by go-lint.yaml against every Go
+# repository and held to what its main already has (scripts/go-lint-ratchet.py).
+#
+# fixtures/go-lint has one example of everything this finds and everything it leaves alone, and
+# scripts/test_go_lint_ratchet.py fails when either changes. Adding a linter needs an example there.
+version: "2"
+
+run:
+  # File names in a finding are relative to the repository, not to this file.
+  relative-path-mode: wd
+  # A test that drops an error loses nothing anyone relies on, and contexts end with the test.
+  tests: false
+  timeout: 30m
+
+linters:
+  default: none
+  enable:
+    - errcheck       # an error nobody looks at, `_ = f()` and `v, _ := f()` included
+    - contextcheck   # a context that is there and is not passed on
+    - bodyclose      # an HTTP response body left open
+    - noctx          # a request or a dial that no context can stop
+    - rowserrcheck   # rows read without asking whether the read ended early
+    - sqlclosecheck  # rows left open
+    - gosec          # G112, G114: an HTTP server with no timeouts
+    - govet          # lostcancel: a cancel function thrown away
+
+  settings:
+    errcheck:
+      check-blank: true
+    gosec:
+      includes: [G112, G114]
+    govet:
+      disable-all: true
+      enable: [lostcancel]
+    rowserrcheck:
+      packages: [github.com/jackc/pgx/v5]
+
+  exclusions:
+    # sqlc and protobuf output is not ours to change.
+    generated: lax
+    presets:
+      # Close, Flush, os.Remove, os.Setenv and the print functions.
+      - std-error-handling
+    rules:
+      # Deferred beside every transaction. After a commit it always returns an error, and before one
+      # the connection is dropped with the transaction still open, which rolls it back.
+      - linters: [errcheck]
+        text: '\.Rollback. is not checked'
+      # The other side has gone, and there is nobody left to answer.
+      - linters: [errcheck]
+        text: '([wW]|[wW]riter)\.Write(String)?. is not checked'
+      # Fails only on a closed connection, which the read or write it bounds then reports.
+      - linters: [errcheck]
+        text: '\.Set(Read|Write)?Deadline. is not checked'
+      # gin's own bookkeeping: it returns the error it was given.
+      - linters: [errcheck]
+        text: '^Error return value of .c\.Error. is not checked'
+
+issues:
+  # Both default to a cap, and a capped count cannot be compared.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+output:
+  formats:
+    text:
+      path: stdout
+      print-issued-lines: false
