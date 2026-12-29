@@ -146,6 +146,7 @@ groups:
       - subscription-core
       - subscription-core-postgres
       - twilio-adapter-core
+      - twilio-adapter-core-postgres
       - user-core
       - user-core-postgres
       - voice-ai-agent-core
