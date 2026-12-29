@@ -1,0 +1,94 @@
+name: Reusable Go Lint
+
+# The lint job of the Go concurrency standard (core-docs,
+# standards/reliability/concurrency-and-timeouts-standard.md, CT-14): golangci-lint with the linters
+# the standard names, as a ratchet. A change fails when a check finds more than main has.
+#
+#   - What runs:      config/go-lint/golangci.yaml, on the golangci-lint that
+#                     scripts/install-golangci-lint.sh pins
+#   - How it is held: scripts/go-lint-ratchet.py
+#
+# A Go repository with a pipeline of its own (platform-shared-go, platform-contracts-go, the tools)
+# calls it as a job of its ci.yaml:
+#
+#   jobs:
+#     go-lint:
+#       permissions:
+#         contents: read
+#         id-token: write
+#       uses: coderaxis/ci-workflows/.github/workflows/go-lint.yaml@v1
+
+on:
+  workflow_call:
+    inputs:
+      go_build_tags:
+        description: "Build tags to read the code with, as `go build -tags` takes them. The ones the image is built with."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  ratchet:
+    name: No new lint findings
+    runs-on: inboxxhq-ci
+    # Two minutes on a warm cache. A runner that has never linted the module's dependencies reads all
+    # of them first.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GOPRIVATE: github.com/coderaxis/*,github.com/inboxxhq-coderaxis/*
+      GONOSUMDB: github.com/coderaxis/*
+    steps:
+      # Full history: the commit this change goes into is linted too.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Mint module-read token
+        uses: coderaxis/ci-workflows/ci-app-token@v1
+        with:
+          scope: read
+          configure-git: "true"
+
+      # Out of the workspace, so that checking out the other commit cannot touch it.
+      - name: Check out the central configuration
+        uses: actions/checkout@v4
+        with:
+          repository: coderaxis/ci-workflows
+          ref: v1
+          path: .central
+          sparse-checkout: |
+            scripts
+            config
+          persist-credentials: false
+
+      - name: Move it out of the workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP:?}/ci-workflows-central"
+          mv .central "${RUNNER_TEMP}/ci-workflows-central"
+
+      - name: Install golangci-lint
+        shell: bash
+        run: bash "${RUNNER_TEMP}/ci-workflows-central/scripts/install-golangci-lint.sh" "${RUNNER_TEMP}"
+
+      - name: No check finds more than main has
+        shell: bash
+        env:
+          BUILD_TAGS: ${{ inputs.go_build_tags }}
+          # The bound govulncheck runs under on these runners (service-ci.yaml), for the same reason.
+          GOMEMLIMIT: 3GiB
+        run: |
+          python3 "${RUNNER_TEMP}/ci-workflows-central/scripts/go-lint-ratchet.py" \
+            --linter "${RUNNER_TEMP}/golangci-lint" --build-tags "${BUILD_TAGS}"
