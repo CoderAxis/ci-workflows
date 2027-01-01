@@ -36,6 +36,7 @@ groups:
       - inboxxhq-announcement-service
       - inboxxhq-auth-service
       - inboxxhq-authz-service
+      - inboxxhq-bandwidth-adapter-service
       - inboxxhq-billing-service
       - inboxxhq-call-routing-service
       - inboxxhq-campaign-service
@@ -70,6 +71,7 @@ groups:
       - inboxxhq-realtime-gateway
       - inboxxhq-stripe-adapter-service
       - inboxxhq-subscription-service
+      - inboxxhq-telnyx-adapter-service
       - inboxxhq-twilio-adapter-service
       - inboxxhq-user-service
       - inboxxhq-voice-ai-agent-service
