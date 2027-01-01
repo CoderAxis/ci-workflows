@@ -331,6 +331,22 @@ jobs:
               )
           rows |= cli_rows
 
+          # A library whose own tests a suite names as evidence (a coverage.go case whose module
+          # is shared/platform-shared-go, say). The loop above reaches services only, so without
+          # this such a case reads as a test that does not exist, however present it is on the
+          # library's main. An artifact opts in by declaring workspace_dir in the catalog - the
+          # same key a service uses to say where it sits - so the plan stays the catalog's answer
+          # and a library nothing cites costs no clone.
+          for entry in sorted(artifacts.glob("*.yaml")):
+              node = yaml.safe_load(entry.read_text(encoding="utf-8")) or {}
+              repo = node.get("repository") or {}
+              dest = (node.get("workspace_dir") or "").strip("/")
+              if not dest or repo.get("resolution", "resolved") != "resolved":
+                  continue
+              if not (repo.get("organization") and repo.get("name")):
+                  continue
+              rows.add(f"{repo['organization']}/{repo['name']}\t{dest}")
+
           print("\n".join(sorted(rows)))
           PY
 
