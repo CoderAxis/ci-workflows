@@ -55,27 +55,12 @@ allow:
       OpenAPI contract describing them.
 
   # ── delete-spec: a real HTTP surface that ADR-0094 retires ──────────────────────────────
-  # These nine differ from the entries above: each publishes a substantial, genuine business
-  # API. They are listed because ADR-0094 decided HTTP contracts are owned by the two BFFs and
-  # by webhook receivers only, and every browser request reaches these services through a BFF
-  # over gRPC. That was verified per service against the edge gateway's own surface
-  # configuration - the routing rules, not the service registry - and each of the nine is the
-  # target of ZERO direct edge routes. The six services that DO still hold direct edge routes
-  # (notification 6, authz 5, org 4, subscription 3, payment 2, announcement 1) are
-  # deliberately absent: deleting their spec would remove the published contract for a route a
-  # browser is calling today, so they wait on the route migration.
-  #
-  # The entry ends when the repository deletes docs/openapi.json. That is not a plain `rm`:
-  # nineteen of these repositories embed the file with //go:embed, so removing it is a COMPILE
-  # failure, and each also carries route-coverage tests, drift scripts, an operationId lock and
-  # Makefile targets that have to go coherently in the same commit.
-  #
-  # STILL OWED, and not hidden: platform-contracts holds an OpenAPI bundle for each of these,
-  # and build_interface_index.py derives the interface index from those bundles rather than
-  # from the catalog. Until the bundles go, the index names an interface the catalog no longer
-  # declares. That repository is held - it carries unpushed work and publishing it triggers a
-  # multi-hour downstream fan-out - so the bundles are batched into one later change instead of
-  # eleven separate ones.
+  # Empty since every repository in this group deleted its docs/openapi.json (e37198c). The
+  # interface index followed on 2027-01-02: platform-contracts #449 removed the bundle entries
+  # nothing publishes, api-contracts #64 gave customer, user, compliance, product and
+  # twilio-adapter an empty-path major, and core-docs #219 regenerated
+  # interface-index.generated.yaml, so it no longer names an HTTP interface the catalog
+  # doesn't declare. A new entry here needs the same two steps: delete the spec, then the bundle.
 
   # ── declare-rest: a real HTTP surface the catalog fails to declare ──────────────────────
   # Blocked on the generator repair described above. Route counts are from the service's own
